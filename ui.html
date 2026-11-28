@@ -1106,7 +1106,11 @@
             return;
           }
           try {
-            const r = await api("/set/" + encodeURIComponent(v), { method: "POST" });
+            const r = await api("/set/" + encodeURIComponent(v), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: "{}"
+            });
             if (!r.ok) throw new Error();
             toast("全局预设已切换为：" + v);
             load(true);
@@ -1260,6 +1264,7 @@
         const isExcluded = (S.excludeProviders || []).includes(p.id);
         const override = (S.providerOverrides && S.providerOverrides[p.id]) || "";
         const modeVal = isExcluded ? "__exclude__" : (override || "__global__");
+        const skippedKeys = (S.skippedUserHeaders && S.skippedUserHeaders[p.id]) || null;
         return `
           <tr>
             <td>
@@ -1270,6 +1275,7 @@
               <span class="badge badge-muted">${esc(p.wire || "other")}</span>
               ${(S.billing?.providers || []).includes(p.id) ? '<div style="font-size:0.8em;color:var(--accent);margin-top:5px">billing 已启用</div>' : ''}
               ${S.billing?.unavailable?.[p.id] ? '<div style="font-size:0.8em;color:var(--text-muted);margin-top:5px">' + esc(S.billing.unavailable[p.id]) + '</div>' : ''}
+              ${skippedKeys ? `<div style="font-size:0.78em;color:var(--text-muted);margin-top:4px" title="检测到用户自定义 ${esc(skippedKeys.join(', '))}，全局切换已保留原值；如需覆盖请右侧单独锁定档案">保留用户自定义头</div>` : ""}
             </td>
             <td>
               <select class="prov-route-sel" data-id="${esc(p.id)}" style="width:100%;max-width:230px">
@@ -1645,7 +1651,11 @@
     $("#fetch-ver").onclick = async () => {
       try {
         toast("正在从 npm 镜像同步最新版本...");
-        const r = await api("/fetch-versions", { method: "POST" });
+        const r = await api("/fetch-versions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
         const res = await r.json();
         if (res.ok) {
           toast("客户端版本已从 npm 同步更新");

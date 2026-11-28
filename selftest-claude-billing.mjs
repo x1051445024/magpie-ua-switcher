@@ -37,7 +37,14 @@ const fixtures = [
 ]
 fs.writeFileSync(provPath, JSON.stringify({ providers: fixtures }))
 const providers = () => JSON.parse(fs.readFileSync(provPath)).providers
-const { UASwitcherPlugin } = await import("./index.mjs")
+const prevEnv = {
+  UA_SWITCHER_CONFIG: process.env.UA_SWITCHER_CONFIG,
+  UA_SWITCHER_PROVIDERS: process.env.UA_SWITCHER_PROVIDERS,
+  UA_SWITCHER_MAGPIE_DIR: process.env.UA_SWITCHER_MAGPIE_DIR,
+}
+const { default: plugin, _internal } = await import("./index.mjs")
+const { resetMagpieDir } = await import("./paths.mjs")
+const UASwitcherPlugin = plugin.server
 await UASwitcherPlugin({}, {})
 let base = `http://127.0.0.1:${globalThis.__uaSwitcherServer.port}`
 const state = async () => (await fetch(base + "/state")).json()
@@ -46,7 +53,7 @@ const config = async patch => {
   assert.equal(r.status, 200, await r.clone().text())
   return r.json()
 }
-const set = async name => { assert.equal((await fetch(base + "/set/" + name, { method: "POST" })).status, 200) }
+const set = async name => { assert.equal((await fetch(base + "/set/" + name, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 200) }
 let checks = 0
 function check(name, actual, expected) { assert.deepEqual(actual, expected, name); checks++ }
 const system = [{ type: "text", text: "Caller system", cache_control: { type: "ephemeral" } }]
@@ -147,5 +154,11 @@ try {
   console.log(JSON.stringify({ checks, allPassed: true, liveConfigTouched: false }))
 } finally {
   echo.stop(true)
-  globalThis.__uaSwitcherServer?.stop(true)
+  _internal.stop({ restore: false })
+  resetMagpieDir()
+  for (const [k, v] of Object.entries(prevEnv)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  fs.rmSync(root, { recursive: true, force: true })
 }

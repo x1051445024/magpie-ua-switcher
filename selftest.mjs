@@ -6,6 +6,11 @@ import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { gzipSync } from "node:zlib"
 
+const prevEnv = {
+  UA_SWITCHER_CONFIG: process.env.UA_SWITCHER_CONFIG,
+  UA_SWITCHER_PROVIDERS: process.env.UA_SWITCHER_PROVIDERS,
+  UA_SWITCHER_MAGPIE_DIR: process.env.UA_SWITCHER_MAGPIE_DIR,
+}
 const taskTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ua-switcher-selftest-"))
 const cfgPath = path.join(taskTestRoot, "ua-switcher.json")
 const provPath = path.join(taskTestRoot, "providers.json")
@@ -27,10 +32,17 @@ fs.writeFileSync(
 )
 const prov = () => JSON.parse(fs.readFileSync(provPath, "utf8")).providers
 
-const { UASwitcherPlugin } = await import("./index.mjs")
+const { default: plugin, _internal } = await import("./index.mjs")
+const { resetMagpieDir } = await import("./paths.mjs")
+const UASwitcherPlugin = plugin.server
 const logs = []
 const hooks = await UASwitcherPlugin({ client: { app: { log: async (o) => logs.push(o.message) } }, directory: os.homedir() }, {})
 const chatHeaders = hooks["chat.headers"]
+
+const JSON_HDR = { "Content-Type": "application/json" }
+const postJson = (url, body = {}) => fetch(url, { method: "POST", headers: JSON_HDR, body: JSON.stringify(body) })
+let base = ""
+const setProf = (name) => postJson(base + "/set/" + name)
 
 let failures = 0
 function eq(name, got, want) {
@@ -52,14 +64,19 @@ async function apply(provider, npm) {
   return out.headers
 }
 
+let asarPath = ""
+try {
+eq("default export is OpenCode plugin object", typeof plugin === "object" && typeof plugin.server === "function", true)
 eq("hook registered", typeof chatHeaders, "function")
 eq("off leaves headers untouched", await apply("any", "@ai-sdk/anthropic"), {})
 
 const port = globalThis.__uaSwitcherServer?.port
 if (!port) throw new Error("test server not running")
-const base = `http://127.0.0.1:${port}`
+base = `http://127.0.0.1:${port}`
 eq("state endpoint", (await (await fetch(base + "/state")).json()).profile, "off")
-eq("set via http", (await (await fetch(base + "/set/codex", { method: "POST" })).json()).profile, "codex")
+eq("set via GET rejected (CSRF)", (await fetch(base + "/set/codex")).status, 405)
+eq("set without json content-type rejected", (await fetch(base + "/set/codex", { method: "POST" })).status, 415)
+eq("set via http", (await (await setProf("codex")).json()).profile, "codex")
 
 // codex × protocols
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -79,7 +96,7 @@ eq("hook preserves unrelated header", mixedHookHeaders.headers["X-Keep"], "mine"
 eq("prototype-named provider uses the global profile", String((await apply("constructor", "@ai-sdk/openai"))["User-Agent"]).startsWith("codex_cli_rs/"), true)
 
 // claude-code
-await fetch(base + "/set/claude-code", { method: "POST" })
+await setProf("claude-code")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("claude-code ua", h["User-Agent"], "claude-cli/2.1.310 (external, cli)")
 eq("claude-code x-app", h["X-App"], "cli")
@@ -92,15 +109,19 @@ eq("claude-code openai no anthropic headers", "anthropic-beta" in h, false)
 eq("claude-code openai no dangerous-direct-browser-access", "anthropic-dangerous-direct-browser-access" in h, false)
 
 // pi dual form
-await fetch(base + "/set/pi", { method: "POST" })
+await setProf("pi")
 eq("pi anthropic ua", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
+h = await apply("any", "@ai-sdk/openai")
+eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
+eq("pi openai originator", h["originator"], "pi")
+eq("pi openai beta", h["OpenAI-Beta"], "responses=experimental")
 h = await apply("any", "@ai-sdk/openai")
 eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("pi openai originator", h["originator"], "pi")
 eq("pi openai beta", h["OpenAI-Beta"], "responses=experimental")
 
 // zcode profile & default exclusion
-await fetch(base + "/set/zcode", { method: "POST" })
+await setProf("zcode")
 eq("zcode provider excluded by default", await apply("zcode", "@ai-sdk/anthropic"), {})
 h = await apply("other", "@ai-sdk/anthropic")
 eq("zcode profile ua", h["User-Agent"], "ZCode/3.16.3 ai-sdk/anthropic/3.0.81")
@@ -117,13 +138,13 @@ eq("other provider keeps global", String((await apply("other", "@ai-sdk/anthropi
 // custom profile from config
 cfg.profiles = { "my-relay": { label: "My Relay", ua: "MyAgent/1.0", headers: { any: { "X-Tag": "hi" } } } }
 fs.writeFileSync(cfgPath, JSON.stringify(cfg))
-await fetch(base + "/set/my-relay", { method: "POST" })
+await setProf("my-relay")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("custom ua", h["User-Agent"], "MyAgent/1.0")
 eq("custom header", h["X-Tag"], "hi")
 
 // version pinning beats built-ins; /versions exposes what is in use
-await fetch(base + "/set/codex", { method: "POST" })
+await setProf("codex")
 const cfgV = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 cfgV.versions = { codex: "9.9.9" }
 fs.writeFileSync(cfgPath, JSON.stringify(cfgV))
@@ -148,25 +169,24 @@ vs = await (await fetch(base + "/versions")).json()
 eq("fallback source is builtin", vs.values.codex.source, "builtin")
 
 // rejects unknown profiles; page renders
-eq("unknown profile rejected", (await fetch(base + "/set/nope", { method: "POST" })).status, 400)
+eq("unknown profile rejected", (await setProf("nope")).status, 400)
 const pageResp = await fetch(base + "/")
 eq("page renders", (await pageResp.text()).includes("magpie UA"), true)
 eq("csp includes img-src data:", (pageResp.headers.get("content-security-policy") || "").includes("img-src 'self' data:"), true)
 const stInit = await (await fetch(base + "/state")).json()
+const pkgMeta = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+eq("state version matches package.json", stInit.version, pkgMeta.version)
 eq("state has resolvedProfiles", typeof stInit.resolvedProfiles?.["claude-code"]?.ua, "string")
 eq("state has events array", Array.isArray(stInit.events), true)
 eq("logs flow through client.app.log", logs.length > 0, true)
 
-// native providers (providers.json headers) — codex
+// native providers (providers.json headers) — codex, NO host forging or plugins.json utimes
 if (process.platform !== "win32") fs.chmodSync(provPath, 0o600)
-await fetch(base + "/set/off", { method: "POST" })
+await setProf("off")
 const beforeNativeSwitch = fs.statSync(pluginListPath).mtimeMs
-await fetch(base + "/set/codex", { method: "POST" })
-eq("native header changes notify Magpie", fs.statSync(pluginListPath).mtimeMs > beforeNativeSwitch, true)
-eq("notification preserves plugin list contents", fs.readFileSync(pluginListPath, "utf8"), pluginListContents)
-const afterNativeSwitch = fs.statSync(pluginListPath).mtimeMs
-await fetch(base + "/set/codex", { method: "POST" })
-eq("unchanged native headers do not reload plugins", fs.statSync(pluginListPath).mtimeMs, afterNativeSwitch)
+await setProf("codex")
+eq("native switch does not touch plugins.json mtime", fs.statSync(pluginListPath).mtimeMs, beforeNativeSwitch)
+eq("plugins.json contents untouched", fs.readFileSync(pluginListPath, "utf8"), pluginListContents)
 let ps = Object.fromEntries(prov().map((p) => [p.id, p]))
 if (process.platform !== "win32") eq("native rewrite keeps providers.json 0600", (fs.statSync(provPath).mode & 0o777).toString(8), "600")
 eq("native rewrite leaves no temp file", fs.existsSync(provPath + ".ua-switcher.tmp"), false)
@@ -181,129 +201,75 @@ eq("excluded native provider untouched", "headers" in ps["zcode"], false)
 eq("applied map persisted", Object.keys(JSON.parse(fs.readFileSync(cfgPath, "utf8")).applied ?? {}).sort(), ["p-anthropic", "p-responses"])
 
 const beforeHostReload = fs.readFileSync(provPath, "utf8")
-const beforeHostReloadStamp = fs.statSync(pluginListPath).mtimeMs
-const reloadHost = () => spawnSync(process.execPath, ["--eval", `const { UASwitcherPlugin } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)}); await UASwitcherPlugin({}, {}); process.exit(0)`], { encoding: "utf8", timeout: 10000 })
+const reloadHost = () => spawnSync(process.execPath, ["--eval", `const { default: plugin, _internal } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)}); await plugin.server({}, {}); _internal.stop({ restore: false }); process.exit(0)`], { encoding: "utf8", timeout: 10000 })
 const reloadedHost = reloadHost()
 eq("fresh plugin host starts successfully", reloadedHost.status, 0)
 eq("host reload keeps native session headers stable", fs.readFileSync(provPath, "utf8"), beforeHostReload)
-eq("host reload does not notify another reload", fs.statSync(pluginListPath).mtimeMs, beforeHostReloadStamp)
-await fetch(base + "/set/opencode", { method: "POST" })
+await setProf("opencode")
 const beforeOpencodeReload = fs.readFileSync(provPath, "utf8")
-const beforeOpencodeReloadStamp = fs.statSync(pluginListPath).mtimeMs
 eq("fresh opencode host starts successfully", reloadHost().status, 0)
 eq("opencode host reload keeps session headers stable", fs.readFileSync(provPath, "utf8"), beforeOpencodeReload)
-eq("opencode host reload does not notify another reload", fs.statSync(pluginListPath).mtimeMs, beforeOpencodeReloadStamp)
-await fetch(base + "/set/codex", { method: "POST" })
+await setProf("codex")
 
 const fakeHostDir = path.join(taskTestRoot, "plugin-host")
 fs.mkdirSync(fakeHostDir)
 const fakeHostFile = path.join(fakeHostDir, "host-0123456789ab.js")
 fs.writeFileSync(fakeHostFile, `
-delete process.env.MAGPIE_ADDR;
-process.stdout.write = process.stderr.write.bind(process.stderr);
-const { UASwitcherPlugin } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)});
-await UASwitcherPlugin({}, {});
+const { default: plugin, _internal } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)});
+await plugin.server({}, {});
 const hostBase = "http://127.0.0.1:" + globalThis.__uaSwitcherServer.port;
-const realTimeout = globalThis.setTimeout;
-let releaseNotification;
-globalThis.setTimeout = (callback, delay, ...args) => {
-  if (delay === 25) {
-    releaseNotification = () => callback(...args);
-    return realTimeout(() => {}, 0);
-  }
-  return realTimeout(callback, delay, ...args);
-};
-const firstSwitch = fetch(hostBase + "/set/off", { method: "POST" });
-for (let attempt = 0; !releaseNotification && attempt < 100; attempt++) {
-  await new Promise(resolve => realTimeout(resolve, 5));
-}
-if (!releaseNotification) process.exit(2);
-let repeatedSwitchFinished = false;
-let unchangedConfigFinished = false;
-const repeatedSwitch = fetch(hostBase + "/set/off", { method: "POST" }).then(() => { repeatedSwitchFinished = true; });
-const unchangedConfig = fetch(hostBase + "/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(() => { unchangedConfigFinished = true; });
-await new Promise(resolve => realTimeout(resolve, 50));
-console.error("pending-identical-switch=" + !repeatedSwitchFinished);
-console.error("pending-unchanged-config=" + !unchangedConfigFinished);
-releaseNotification();
-await Promise.all([firstSwitch, repeatedSwitch, unchangedConfig]);
+await fetch(hostBase + "/set/off", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+_internal.stop({ restore: false });
 process.exit(0);
 `)
-const beforeNativeEventStamp = fs.statSync(pluginListPath).mtimeMs
 const nativeEventHost = spawnSync(process.execPath, [fakeHostFile], { encoding: "utf8", timeout: 10000 })
-eq("native host exits successfully after configuration change", nativeEventHost.status, 0)
-eq("native host emits its cache invalidation event", nativeEventHost.stdout.trim(), JSON.stringify({ event: "auth" }))
-eq("native event does not restart the plugin host", fs.statSync(pluginListPath).mtimeMs, beforeNativeEventStamp)
-eq("identical switch waits for pending notification", nativeEventHost.stderr.includes("pending-identical-switch=true"), true)
-eq("unchanged config waits for pending notification", nativeEventHost.stderr.includes("pending-unchanged-config=true"), true)
-await fetch(base + "/set/codex", { method: "POST" })
-
-// A large RPC line can have bytes pending when a switch sends its notification.
-fs.writeFileSync(fakeHostFile, `
-import fs from "node:fs";
-import { Writable } from "node:stream";
-const { UASwitcherPlugin } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)});
-await UASwitcherPlugin({}, {});
-process.stdout._write = (data, encoding, callback) => {
-  const bytes = Buffer.from(data);
-  fs.writeSync(1, bytes.subarray(0, 4096));
-  setTimeout(() => { fs.writeSync(1, bytes.subarray(4096)); callback(); }, 50);
-};
-const rpcWrite = Writable.prototype.write.bind(process.stdout);
-process.stdout.write = process.stderr.write.bind(process.stderr);
-const writes = [1, 2].map(id => new Promise((resolve, reject) => {
-  rpcWrite(JSON.stringify({ id, event: "chunk", data: "A".repeat(87384) }) + String.fromCharCode(10), error => error ? reject(error) : resolve());
-}));
-await Promise.all([...writes, fetch("http://127.0.0.1:" + globalThis.__uaSwitcherServer.port + "/set/off", { method: "POST" })]);
-process.exit(0);
-`)
-const fragmentedHost = spawnSync(process.execPath, [fakeHostFile], { encoding: "utf8", timeout: 10000 })
-let fragmentedFrames = []
-let fragmentParseError = false
-try { fragmentedFrames = fragmentedHost.stdout.trim().split("\n").map(line => JSON.parse(line)) } catch { fragmentParseError = true }
-eq("fragmented RPC host completes the switch", fragmentedHost.status, 0)
-eq("cache notification does not split a pending RPC frame", fragmentParseError, false)
-eq("pending RPC chunk frames are retained", fragmentedFrames.filter(frame => frame.event === "chunk").length, 2)
-eq("pending RPC payload bytes are retained", fragmentedFrames.filter(frame => frame.event === "chunk").every(frame => frame.data === "A".repeat(87384)), true)
-eq("fragmented RPC stream contains the notification", fragmentedFrames.filter(frame => frame.event === "auth"), [{ event: "auth" }])
-await fetch(base + "/set/codex", { method: "POST" })
+eq("native host exits cleanly without stdout auth forging", [nativeEventHost.status, nativeEventHost.stdout.trim()], [0, ""])
+await setProf("codex")
 
 // native providers — back to off removes exactly our keys
-const beforeNativeOff = fs.statSync(pluginListPath).mtimeMs
-await fetch(base + "/set/off", { method: "POST" })
-eq("off notifies Magpie to stop using cached headers", fs.statSync(pluginListPath).mtimeMs > beforeNativeOff, true)
+await setProf("off")
 ps = Object.fromEntries(prov().map((p) => [p.id, p]))
 eq("off removes our UA", "User-Agent" in (ps["p-responses"].headers ?? {}), false)
 eq("off keeps user's header", ps["p-responses"].headers["X-Keep"], "mine")
 eq("off drops empty headers field", "headers" in ps["p-anthropic"], false)
 eq("applied map cleared", Object.keys(JSON.parse(fs.readFileSync(cfgPath, "utf8")).applied ?? {}), [])
 
-// Same-name headers are restored, and a user's later edits are not deleted.
+// User-configured colliding headers (e.g. User-Agent: mine/1.0) are NOT overwritten on global switch,
+// unless explicitly opted in via providerOverrides, and original values restore on off.
 const originalHeaderProviders = JSON.parse(fs.readFileSync(provPath, "utf8"))
 const userHeaderProviders = structuredClone(originalHeaderProviders)
 userHeaderProviders.providers[0].headers = { "X-Keep": "mine", "user-agent": "my-client/1", ORIGINATOR: "my-client" }
 fs.writeFileSync(provPath, JSON.stringify(userHeaderProviders))
-await fetch(base + "/set/codex", { method: "POST" })
+await setProf("codex")
+eq("global switch preserves user's own User-Agent and colliding headers", prov()[0].headers, userHeaderProviders.providers[0].headers)
+const stSkipped = await (await fetch(base + "/state")).json()
+eq("state reports skippedUserHeaders for global switch", Array.isArray(stSkipped.skippedUserHeaders?.["p-responses"]), true)
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { "p-responses": "codex" } }) })
 ps = Object.fromEntries(prov().map((p) => [p.id, p]))
+eq("explicit providerOverride applies over user UA", String(ps["p-responses"].headers["User-Agent"]).startsWith("codex_cli_rs/"), true)
 eq("native has one UA regardless of case", Object.keys(ps["p-responses"].headers).filter((k) => k.toLowerCase() === "user-agent"), ["User-Agent"])
 eq("native has one originator regardless of case", Object.keys(ps["p-responses"].headers).filter((k) => k.toLowerCase() === "originator"), ["originator"])
-await fetch(base + "/set/pi", { method: "POST" })
-await fetch(base + "/set/off", { method: "POST" })
-eq("off restores headers from before the first profile", prov()[0].headers, userHeaderProviders.providers[0].headers)
-await fetch(base + "/set/codex", { method: "POST" })
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { "p-responses": "pi" } }) })
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: {} }) })
+await setProf("off")
+eq("off restores headers from before explicit override", prov()[0].headers, userHeaderProviders.providers[0].headers)
+
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { "p-responses": "codex" } }) })
 const userEditedHeaders = JSON.parse(fs.readFileSync(provPath, "utf8"))
 userEditedHeaders.providers[0].headers["User-Agent"] = "manually-edited/2"
 fs.writeFileSync(provPath, JSON.stringify(userEditedHeaders))
-await fetch(base + "/set/off", { method: "POST" })
+await setProf("off")
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: {} }) })
 eq("off preserves a later user edit to managed UA", prov()[0].headers["User-Agent"], "manually-edited/2")
 eq("off does not reintroduce an old case alias over a user edit", "user-agent" in prov()[0].headers, false)
 for (const nextProfile of ["off", "pi"]) {
-  await fetch(base + "/set/codex", { method: "POST" })
+  await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { "p-responses": "codex" } }) })
   const userAddedAlias = JSON.parse(fs.readFileSync(provPath, "utf8"))
   userAddedAlias.providers[0].headers["user-agent"] = "manual-alias/3"
   fs.writeFileSync(provPath, JSON.stringify(userAddedAlias))
-  await fetch(base + "/set/" + nextProfile, { method: "POST" })
-  await fetch(base + "/set/off", { method: "POST" })
+  await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { "p-responses": nextProfile } }) })
+  await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: {} }) })
+  await setProf("off")
   eq(`off removes owned UA beside a manual alias after ${nextProfile}`, prov()[0].headers, { "X-Keep": "mine", "user-agent": "manual-alias/3", ORIGINATOR: "my-client" })
 }
 fs.writeFileSync(provPath, JSON.stringify(originalHeaderProviders))
@@ -311,24 +277,26 @@ fs.writeFileSync(provPath, JSON.stringify(originalHeaderProviders))
 const prototypeHeaderProviders = structuredClone(originalHeaderProviders)
 prototypeHeaderProviders.providers.push({ id: "__proto__", baseAPI: "responses", responses: "http://x/v1", headers: { "user-agent": "original/1" } })
 fs.writeFileSync(provPath, JSON.stringify(prototypeHeaderProviders))
-await fetch(base + "/set/codex", { method: "POST" })
-await fetch(base + "/set/pi", { method: "POST" })
-await fetch(base + "/set/off", { method: "POST" })
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { __proto__: "codex" } }) })
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: { __proto__: "pi" } }) })
+await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: {} }) })
+await setProf("off")
 eq("prototype-named provider restores original headers", prov().find((p) => p.id === "__proto__").headers, { "user-agent": "original/1" })
 eq("prototype-named provider clears ownership ledger", Object.keys(JSON.parse(fs.readFileSync(cfgPath, "utf8")).appliedHeaders ?? {}), [])
 fs.writeFileSync(provPath, JSON.stringify(originalHeaderProviders))
 
 // Upgrade an active key-only ledger without treating old plugin values as originals.
-await fetch(base + "/set/codex", { method: "POST" })
+await setProf("codex")
 const legacyHeaderProviders = JSON.parse(fs.readFileSync(provPath, "utf8"))
 legacyHeaderProviders.providers[0].headers["user-agent"] = "legacy-original/1"
 const legacyCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 delete legacyCfg.appliedHeaders
 for (const profile of ["codex", "pi", "off"]) {
   fs.writeFileSync(provPath, JSON.stringify(legacyHeaderProviders))
-  fs.writeFileSync(cfgPath, JSON.stringify({ ...legacyCfg, profile }))
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...legacyCfg, profile, providerOverrides: { "p-responses": profile } }))
   eq(`legacy ${profile} migration starts successfully`, reloadHost().status, 0)
-  await fetch(base + "/set/off", { method: "POST" })
+  await fetch(base + "/config", { method: "POST", headers: JSON_HDR, body: JSON.stringify({ providerOverrides: {} }) })
+  await setProf("off")
   eq(`legacy ${profile} migration removes old plugin headers on off`, prov()[0].headers, { "X-Keep": "mine", "user-agent": "legacy-original/1" })
   eq(`legacy ${profile} migration removes headers without originals`, "headers" in prov()[1], false)
   eq(`legacy ${profile} migration clears ownership`, Object.keys(JSON.parse(fs.readFileSync(cfgPath, "utf8")).appliedHeaders ?? {}), [])
@@ -342,23 +310,47 @@ aliasCfg.profiles["case-aliases"] = {
   headers: { any: { "user-agent": "custom/2", ORIGINATOR: "any" }, openai: { originator: "openai" } },
 }
 fs.writeFileSync(cfgPath, JSON.stringify(aliasCfg))
-await fetch(base + "/set/case-aliases", { method: "POST" })
+await setProf("case-aliases")
 eq("native custom UA has one case alias", Object.keys(prov()[0].headers).filter((k) => k.toLowerCase() === "user-agent"), ["user-agent"])
 eq("native custom originator has one case alias", Object.keys(prov()[0].headers).filter((k) => k.toLowerCase() === "originator"), ["originator"])
 eq("native custom protocol header wins", prov()[0].headers.originator, "openai")
-await fetch(base + "/set/off", { method: "POST" })
+await setProf("off")
 eq("native custom aliases leave no plugin headers on off", prov()[0].headers, originalHeaderProviders.providers[0].headers)
 
-// external rewrite of providers.json is self-healed by chatHeaders
-await fetch(base + "/set/codex", { method: "POST" })
+// chat.headers never writes providers.json (eliminates race with concurrent Magpie edits)
+await setProf("codex")
 const wiped = JSON.parse(fs.readFileSync(provPath, "utf8"))
 for (const p of wiped.providers) delete p.headers
 fs.writeFileSync(provPath, JSON.stringify(wiped))
 await apply("p-responses", "@ai-sdk/openai")
-const healed = JSON.parse(fs.readFileSync(provPath, "utf8"))
-const pResp = healed.providers.find((p) => p.id === "p-responses")
-eq("external providers.json wipe self-healed", String(pResp?.headers?.["User-Agent"]).startsWith("codex_cli_rs/"), true)
-await fetch(base + "/set/off", { method: "POST" })
+eq("chat.headers does not rewrite providers.json", "headers" in (prov().find((p) => p.id === "p-responses") ?? {}), false)
+await setProf("off")
+
+// Owner shutdown restores providers.json while keeping user's profile preference
+{
+  const shutDir = path.join(taskTestRoot, "shutdown-restore")
+  fs.mkdirSync(shutDir)
+  const shutCfg = path.join(shutDir, "ua-switcher.json")
+  const shutProv = path.join(shutDir, "providers.json")
+  fs.writeFileSync(shutCfg, JSON.stringify({ profile: "codex", port: 0, autoVersions: false }))
+  fs.writeFileSync(shutProv, JSON.stringify({ providers: [{ id: "p-a", key: "k", baseAPI: "anthropic", headers: { "X-Keep": "1" } }] }))
+  const shutScript = `
+    const { default: p, _internal } = await import(${JSON.stringify(new URL("./index.mjs", import.meta.url).href)});
+    await p.server({}, {});
+    const mid = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(shutProv)}, "utf8")).providers[0].headers["User-Agent"];
+    if (!String(mid || "").startsWith("codex_cli_rs/")) process.exit(2);
+    _internal.stop({ restore: true });
+  `
+  const sr = spawnSync(process.execPath, ["--eval", shutScript], {
+    env: { ...process.env, UA_SWITCHER_CONFIG: shutCfg, UA_SWITCHER_PROVIDERS: shutProv },
+    encoding: "utf8",
+    timeout: 10000,
+  })
+  eq("owner shutdown child exits 0", sr.status, 0)
+  const afterProv = JSON.parse(fs.readFileSync(shutProv, "utf8")).providers[0].headers
+  eq("owner shutdown restores providers.json", afterProv, { "X-Keep": "1" })
+  eq("owner shutdown keeps user profile preference", JSON.parse(fs.readFileSync(shutCfg, "utf8")).profile, "codex")
+}
 
 // /config endpoint: pins, exclusions, overrides, custom profiles
 async function postCfg(body) {
@@ -374,7 +366,7 @@ eq("state says providers.json is missing", [st0.providers.map((p) => p.id), st0.
 fs.renameSync(provPath + ".away", provPath)
 let rc = await postCfg({ versions: { codex: "8.8.8" } })
 eq("config saves pins", rc.j.ok, true)
-await fetch(base + "/set/codex", { method: "POST" })
+await setProf("codex")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("config pin wins", String(h["User-Agent"]).startsWith("codex_cli_rs/8.8.8 ("), true)
 rc = await postCfg({ versions: { codex: "" } })
@@ -391,7 +383,7 @@ eq("reserved profile id rejected", (await postCfg({ profiles: { off: { ua: "x/1"
 eq("override unknown profile rejected", (await postCfg({ providerOverrides: { newapi: "nope" } })).status, 400)
 eq("bad excludes rejected", (await postCfg({ excludeProviders: ["x", 5] })).status, 400)
 for (const name of ["constructor", "toString", "__proto__"]) {
-  eq(`inherited profile ${name} rejected by set`, (await fetch(base + `/set/${name}`, { method: "POST" })).status, 400)
+  eq(`inherited profile ${name} rejected by set`, (await setProf(name)).status, 400)
   eq(`inherited profile ${name} rejected by override`, (await postCfg({ providerOverrides: { newapi: name } })).status, 400)
 }
 eq("non-string override profile rejected", (await postCfg({ providerOverrides: { newapi: ["codex"] } })).status, 400)
@@ -399,13 +391,26 @@ for (const ctl of ["\r", "\n", "\0"]) {
   eq(`scalar UA rejects control ${ctl.charCodeAt(0)}`, (await postCfg({ profiles: { badua: { ua: `client/1${ctl}evil` } } })).status, 400)
   eq(`dual UA rejects control ${ctl.charCodeAt(0)}`, (await postCfg({ profiles: { badua: { forms: { openai: { ua: `client/1${ctl}evil` } } } } })).status, 400)
 }
-await fetch(base + "/set/off", { method: "POST" })
+await setProf("off")
 
 const csrfPost = await fetch(base + "/set/codex", {
   method: "POST",
-  headers: { Origin: "https://evil.example.com", "Sec-Fetch-Site": "cross-site" },
+  headers: { Origin: "https://evil.example.com", "Sec-Fetch-Site": "cross-site", ...JSON_HDR },
+  body: "{}",
 })
 eq("csrf cross-origin rejected", csrfPost.status, 403)
+const wrongOriginPort = await fetch(base + "/config", {
+  method: "POST",
+  headers: { Origin: "http://localhost:5173", ...JSON_HDR },
+  body: "{}",
+})
+eq("localhost wrong port Origin rejected", wrongOriginPort.status, 403)
+const wrongHostPort = await fetch(base + "/config", {
+  method: "POST",
+  headers: { Host: "127.0.0.1:9999", ...JSON_HDR },
+  body: "{}",
+})
+eq("localhost wrong port Host rejected", wrongHostPort.status, 403)
 const badCtPost = await fetch(base + "/config", {
   method: "POST",
   headers: { "Content-Type": "text/plain" },
@@ -415,7 +420,7 @@ eq("config text/plain simple request rejected", badCtPost.status, 415)
 
 rc = await postCfg({ profiles: { mycli: { label: "MyCli", ua: "MyCli/2.0", headers: { any: { "X-T": "1" } } } } })
 eq("config saves custom profile", rc.j.ok, true)
-await fetch(base + "/set/mycli", { method: "POST" })
+await setProf("mycli")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("custom via config ua", h["User-Agent"], "MyCli/2.0")
 eq("custom via config header", h["X-T"], "1")
@@ -427,13 +432,13 @@ eq("config saves excludes", rc.j.state.excludeProviders, ["zcode", "other"])
 eq("excluded other untouched", await apply("other", "@ai-sdk/anthropic"), {})
 rc = await postCfg({ excludeProviders: ["zcode"] })
 eq("config restores excludes", rc.j.state.excludeProviders, ["zcode"])
-await fetch(base + "/set/off", { method: "POST" })
+await setProf("off")
 rc = await postCfg({ profiles: {} })
 eq("config deletes custom profiles", rc.j.state.customProfiles, {})
 
 rc = await postCfg({ versions: { pi: "2.2.0" } })
 eq("config saves pi pin", rc.j.ok, true)
-await fetch(base + "/set/pi", { method: "POST" })
+await setProf("pi")
 eq("pinned pi version wins on openai", String((await apply("any", "@ai-sdk/openai"))["User-Agent"]).startsWith("pi/2.2.0 ("), true)
 eq("pi anthropic keeps piClaude while only pi is pinned", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
 rc = await postCfg({ versions: { piClaude: "2.2.0" } })
@@ -443,7 +448,7 @@ rc = await postCfg({ versions: { pi: "", piClaude: "" } })
 eq("config clears pi and piClaude pins", rc.j.ok, true)
 
 // opencode profile: OpenCode v2 CLI UA + opencode identity/session headers
-await fetch(base + "/set/opencode", { method: "POST" })
+await setProf("opencode")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("opencode ua", h["User-Agent"], "opencode/latest/2.4.2/cli")
 eq("opencode referer", h["HTTP-Referer"], "https://opencode.ai/")
@@ -464,7 +469,7 @@ eq("opencode pin cleared", rc.j.ok, true)
 eq("removed bun version key rejected", (await postCfg({ versions: { bun: "1.4.4" } })).status, 400)
 
 // antigravity profile: Hub UA only, cl= only for known builds
-await fetch(base + "/set/antigravity", { method: "POST" })
+await setProf("antigravity")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("antigravity ua shape", /^antigravity\/hub\/\d+\.\d+\.\d+ \(aidev_client; os_type=\w+; arch=\w+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("antigravity sends no extra headers", Object.keys(h), ["User-Agent"])
@@ -476,7 +481,7 @@ rc = await postCfg({ versions: { antigravity: "" } })
 eq("antigravity pin cleared", rc.j.ok, true)
 
 // asar reader — antigravity version detection anchors on it
-const asarPath = path.join(os.tmpdir(), `ua-switcher-selftest-${process.pid}.asar`)
+asarPath = path.join(os.tmpdir(), `ua-switcher-selftest-${process.pid}.asar`)
 {
   const pkg = Buffer.from(JSON.stringify({ name: "antigravity", version: "2.26.0" }))
   const header = Buffer.from(JSON.stringify({ files: { "package.json": { size: pkg.length, offset: "0" } } }))
@@ -489,9 +494,8 @@ const asarPath = path.join(os.tmpdir(), `ua-switcher-selftest-${process.pid}.asa
   pre.writeUInt32LE(jsonLen, 12)
   fs.writeFileSync(asarPath, Buffer.concat([pre, header, Buffer.alloc(headerSize - 8 - jsonLen), pkg]))
 }
-const { readAsarPackageVersion } = await import("./index.mjs")
-eq("asar reader parses package.json", readAsarPackageVersion(asarPath), "2.26.0")
-eq("asar reader rejects missing file", readAsarPackageVersion(path.join(os.tmpdir(), "nope-does-not-exist.asar")), null)
+eq("asar reader parses package.json", _internal.readAsarPackageVersion(asarPath), "2.26.0")
+eq("asar reader rejects missing file", _internal.readAsarPackageVersion(path.join(os.tmpdir(), "nope-does-not-exist.asar")), null)
 const vsA = (await (await fetch(base + "/versions")).json()).values.antigravity
 // the version comes from the local install when there is one, so only its
 // shape and provenance are asserted, not a number this machine may update
@@ -513,7 +517,7 @@ const provDoc = () => JSON.parse(fs.readFileSync(provPath, "utf8")).providers
 const providerOf = (id) => provDoc().find((p) => p.id === id) ?? null
 const metaOf = (id) => providerOf(id)?.extraBody?.metadata ?? null
 const uidOf = (id) => metaOf(id)?.user_id ?? ""
-const setProfile = async (name) => (await fetch(`${base}/set/${name}`, { method: "POST" })).json()
+const setProfile = async (name) => (await setProf(name)).json()
 const cfgDoc = () => JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 const writeProviders = (mutate) => {
   const doc = JSON.parse(fs.readFileSync(provPath, "utf8"))
@@ -1110,7 +1114,7 @@ fs.rmSync(ptmp, { recursive: true, force: true })
 
 // --- extractPiClaudeVersionFromTarball & POST /fetch-versions (offline mock registry) ---
 {
-  const { extractPiClaudeVersionFromTarball } = await import("./index.mjs")
+  const extractPiClaudeVersionFromTarball = _internal.extractPiClaudeVersionFromTarball
   const makeTarGz = (files) => {
     const chunks = []
     for (const f of files) {
@@ -1201,7 +1205,9 @@ fs.rmSync(ptmp, { recursive: true, force: true })
   try {
     fs.rmSync(versionsPath, { force: true })
     setRegistry(mockBase)
-    const r1 = await fetch(base + "/fetch-versions", { method: "POST" })
+    eq("fetch-versions GET rejected", (await fetch(base + "/fetch-versions")).status, 405)
+    eq("fetch-versions missing json ct rejected", (await fetch(base + "/fetch-versions", { method: "POST" })).status, 415)
+    const r1 = await postJson(base + "/fetch-versions")
     const j1 = await r1.json()
     eq("fetch-versions ok with tarball extraction", [r1.status, j1.ok, j1.fetched.pi, j1.fetched.piClaude, j1.fetched.opencode], [200, true, "1.8.0", "2.9.99", "2.5.0"])
     const v1 = (await (await fetch(base + "/versions")).json()).values
@@ -1217,7 +1223,7 @@ fs.rmSync(ptmp, { recursive: true, force: true })
 
     failTarball = true
     fs.rmSync(versionsPath, { force: true })
-    const r2 = await fetch(base + "/fetch-versions", { method: "POST" })
+    const r2 = await postJson(base + "/fetch-versions")
     const j2 = await r2.json()
     eq("fetch-versions falls back when tarball fails", [r2.status, j2.ok, j2.fetched.pi, "piClaude" in j2.fetched], [200, true, "1.9.0", false])
     const v2 = (await (await fetch(base + "/versions")).json()).values
@@ -1233,6 +1239,16 @@ fs.rmSync(ptmp, { recursive: true, force: true })
     setRegistry(null)
     fs.rmSync(versionsPath, { force: true })
   }
+}
+} finally {
+  _internal.stop({ restore: false })
+  resetMagpieDir()
+  for (const [k, v] of Object.entries(prevEnv)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  if (asarPath) fs.rmSync(asarPath, { force: true })
+  fs.rmSync(taskTestRoot, { recursive: true, force: true })
 }
 
 console.error(failures ? `\n${failures} FAILURES` : "\nall tests passed")

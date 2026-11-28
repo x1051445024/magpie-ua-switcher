@@ -73,16 +73,16 @@ magpie plugin add ./magpie-ua-switcher
 **curl**:
 
 ```bash
-curl http://127.0.0.1:3426/set/codex        # Codex CLI
-curl http://127.0.0.1:3426/set/claude-code  # Claude Code
-curl http://127.0.0.1:3426/set/pi           # pi (dual identity, auto by protocol)
-curl http://127.0.0.1:3426/set/zcode        # ZCode client
-curl http://127.0.0.1:3426/set/opencode     # opencode (OpenCode v2 CLI UA + session headers)
-curl http://127.0.0.1:3426/set/antigravity  # Antigravity Hub
-curl http://127.0.0.1:3426/set/off          # off — stop rewriting (requests still pass through plugin/middleware)
-curl http://127.0.0.1:3426/state            # current state
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/codex        # Codex CLI
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/claude-code  # Claude Code
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/pi           # pi (dual identity, auto by protocol)
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/zcode        # ZCode client
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/opencode     # opencode (OpenCode v2 CLI UA + session headers)
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/antigravity  # Antigravity Hub
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/off          # off — stop rewriting (requests still pass through plugin/middleware)
+curl http://127.0.0.1:3426/state                                                        # current state
 curl -X POST http://127.0.0.1:3426/config -H "content-type: application/json" \
-  -d '{"excludeProviders":["zcode"],"versions":{"codex":"0.170.0"}}'  # scripted edits
+  -d '{"excludeProviders":["zcode"],"versions":{"codex":"0.170.0"}}'                   # scripted edits
 ```
 
 **Config file**: edit `~/.config/magpie/ua-switcher.json` (`/config/magpie/ua-switcher.json` in magpie's Docker image; see [Where the files are](#where-the-files-are)); the next request through the gateway picks it up.
@@ -129,9 +129,14 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 - `versions` — hand pins, e.g. `{"codex": "0.170.0"}`; always beats a fetched value.
 - `injectMetadata` — default true. Write Claude Code's `metadata.user_id` as `extraBody` on the Messages providers of a Claude Code profile; off removes what the plugin wrote and touches nothing else.
 - `claudeBilling` — default false. Enable final-wire loopback forwarding for supported native Claude Messages providers; the Web UI shows affected providers and unsupported network settings.
+- `overwriteUserHeaders` — default `false`. Global profile switches skip providers that already define colliding user headers (such as a custom `User-Agent`), unless overridden per provider in `providerOverrides` or this option is enabled.
 - `profiles` — custom profiles, merged over the built-ins. Single form: `{ "label", "ua", "headers": { "any": {}, "anthropic": {}, "openai": {} } }`; per-protocol forms: `forms: { anthropic, openai, default }`.
 - `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling` — internal bookkeeping of original/written headers, metadata and forwarding URLs in `providers.json`; don't edit by hand or restore an older ledger while keeping newer provider configuration.
 - `sessionIds` — internal Codex and opencode session identifiers, persisted so host reloads do not regenerate headers and trigger repeated reloads.
+
+### Network access
+
+When `autoVersions` is `true` (default), the plugin sends `GET` requests at most once every `updateEveryHours` (default `24`) to `https://registry.npmjs.org` (falling back to `https://registry.npmmirror.com`) to check the latest versions for `@openai/codex`, `@anthropic-ai/claude-code`, `@earendil-works/pi-ai`, and `@opencode/cli`. Set `"autoVersions": false` in `ua-switcher.json` (or disable it via `/config`) to turn off outbound requests, or set `"registry"` to point to a custom mirror.
 
 ### Where the files are
 

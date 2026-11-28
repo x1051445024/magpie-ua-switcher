@@ -70,16 +70,16 @@ magpie plugin add ./magpie-ua-switcher                  # 或本地路径
 也可以 curl 或直接改配置文件（热生效）：
 
 ```bash
-curl http://127.0.0.1:3426/set/codex        # 切到 Codex CLI
-curl http://127.0.0.1:3426/set/claude-code  # 切到 Claude Code
-curl http://127.0.0.1:3426/set/pi           # 切到 pi（按协议自动双形态）
-curl http://127.0.0.1:3426/set/zcode        # 切到 ZCode 客户端
-curl http://127.0.0.1:3426/set/opencode     # 切到 opencode（OpenCode v2 CLI UA + 会话头）
-curl http://127.0.0.1:3426/set/antigravity  # 切到 Antigravity Hub
-curl http://127.0.0.1:3426/set/off          # 关闭改写（停止改写头与元数据，请求仍经过插件与中间件）
-curl http://127.0.0.1:3426/state            # 查看当前状态
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/codex        # 切到 Codex CLI
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/claude-code  # 切到 Claude Code
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/pi           # 切到 pi（按协议自动双形态）
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/zcode        # 切到 ZCode 客户端
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/opencode     # 切到 opencode（OpenCode v2 CLI UA + 会话头）
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/antigravity  # 切到 Antigravity Hub
+curl -X POST -H "Content-Type: application/json" http://127.0.0.1:3426/set/off          # 关闭改写（停止改写头与元数据，请求仍经过插件与中间件）
+curl http://127.0.0.1:3426/state                                                        # 查看当前状态
 curl -X POST http://127.0.0.1:3426/config -H "content-type: application/json" \
-  -d '{"excludeProviders":["zcode"],"versions":{"codex":"0.170.0"}}'  # 编程式改配置
+  -d '{"excludeProviders":["zcode"],"versions":{"codex":"0.170.0"}}'                   # 编程式改配置
 ```
 
 3. **直接改配置文件** `~/.config/magpie/ua-switcher.json`（magpie Docker 镜像里是 `/config/magpie/ua-switcher.json`，见[文件位置](#文件位置)；下一次请求经过网关时生效）。
@@ -119,6 +119,7 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 - `profile`：全局当前档案（网页/curl 改的就是它）。
 - `excludeProviders`：不改写的 provider 列表。默认排除 `zcode`——Z.ai 上游要求 ZCode 客户端身份（免费 Start Plan 非此身份返回 405）。
 - `providerOverrides`：按 provider 覆盖，如 `{"newapi": "codex"}`。
+- `overwriteUserHeaders`：默认 `false`。全局切换时若供应商已手写冲突头（如自定义 `User-Agent`），保留用户原值并跳过改写；在单供应商覆盖中选择档案可显式替换并支持切回恢复。
 - `port`：网页监听端口。托管插件从 Magpie 插件 `options.port` 同步，未指定时为 3426；改插件选项后需重载。独立运行时使用本字段。
 - `log`：`change` | `always` | `off`。
 - `selfcheck`：自检模式，见下。
@@ -129,6 +130,10 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 - `profiles`：自定义档案，合并覆盖同名内置。单形态 `{ "label", "ua", "headers": {"any","anthropic","openai"} }`；双形态 `forms: { anthropic, openai, default }`。
 - `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling`：插件内部记账，保存 providers.json 的原始/写入请求头、metadata 和转发地址；勿手工编辑，也勿在保留新版供应商配置时回写旧版记账数据。
 - `sessionIds`：内部 Codex 和 opencode 会话标识，持久化后宿主重载不会重新生成请求头并触发反复重载。
+
+### 网络访问说明
+
+当 `autoVersions` 为 `true`（默认）时，插件每隔 `updateEveryHours`（默认 `24` 小时）向 `https://registry.npmjs.org`（失败回退至 `https://registry.npmmirror.com`）发起 `GET` 请求，获取 `@openai/codex`、`@anthropic-ai/claude-code`、`@earendil-works/pi-ai` 与 `@opencode/cli` 的最新版本。可在 `ua-switcher.json` 中设置 `"autoVersions": false` 关闭外网请求，或通过 `"registry"` 指定自定义源。
 
 ### 文件位置
 
