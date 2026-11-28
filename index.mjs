@@ -17,7 +17,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { randomBytes, randomUUID } from "node:crypto"
-import { Writable } from "node:stream"
+import { fileURLToPath } from "node:url"
 import {
   adoptLegacy,
   configPath,
@@ -28,6 +28,17 @@ import {
   zcodeMidPath,
 } from "./paths.mjs"
 
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
+const PKG_META = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"))
+  } catch {
+    return {}
+  }
+})()
+const PKG_NAME = typeof PKG_META.name === "string" && PKG_META.name ? PKG_META.name : "magpie-ua-switcher"
+const PKG_VERSION = typeof PKG_META.version === "string" && PKG_META.version ? PKG_META.version : "0.0.0"
+
 let CONFIG_PATH = configPath()
 let PROVIDERS_PATH = providersPath()
 let VERSIONS_PATH = versionsPath()
@@ -37,9 +48,7 @@ let cache = { mtime: -1, cfg: null }
 let versionsCache = { mtime: -1, data: null }
 let providersUiCache = { mtime: -1, list: null, error: null } // read-only once cached
 let zcodeMidCache = { checkedAt: 0, mid: "" }
-let lastAppliedMtime = -1
-let lastProvidersMtime = -1
-let providerNotification = Promise.resolve()
+let skippedUserHeaders = Object.create(null)
 
 function refreshPaths() {
   const nextCfg = configPath()
@@ -55,8 +64,7 @@ function refreshPaths() {
     versionsCache = { mtime: -1, data: null }
     providersUiCache = { mtime: -1, list: null, error: null }
     zcodeMidCache = { checkedAt: 0, mid: "" }
-    lastAppliedMtime = -1
-    lastProvidersMtime = -1
+    skippedUserHeaders = Object.create(null)
   }
 }
 
@@ -234,6 +242,7 @@ const DEFAULTS = {
   profile: "off",
   excludeProviders: ["zcode"],
   providerOverrides: {},
+  overwriteUserHeaders: false,
   port: DEFAULT_PORT,
   log: "change",
   profiles: {},
@@ -295,6 +304,7 @@ function normalize(raw) {
   const c = { ...DEFAULTS, ...(raw && typeof raw === "object" ? raw : {}) }
   c.excludeProviders = Array.isArray(c.excludeProviders) ? c.excludeProviders.map(String) : [...DEFAULTS.excludeProviders]
   c.providerOverrides = c.providerOverrides && typeof c.providerOverrides === "object" && !Array.isArray(c.providerOverrides) ? c.providerOverrides : {}
+  c.overwriteUserHeaders = c.overwriteUserHeaders === true
   c.profiles = c.profiles && typeof c.profiles === "object" && !Array.isArray(c.profiles) ? c.profiles : {}
   c.port = Number.isInteger(c.port) && c.port >= 0 && c.port <= 65535 ? c.port : DEFAULT_PORT
   c.log = ["always", "change", "off"].includes(c.log) ? c.log : "change"
@@ -396,7 +406,7 @@ function versionsOf(cfg) {
 // --override_ide_version). Reading it keeps the profile's UA in step with a
 // client upgrade without any network call. Any failure means "unknown" and the
 // built-in / pinned version wins.
-export function readAsarPackageVersion(asarPath) {
+function readAsarPackageVersion(asarPath) {
   let fd
   try {
     fd = fs.openSync(asarPath, "r")
@@ -609,132 +619,128 @@ function wireOf(p) {
   return "other"
 }
 
-function providersApply(cfg) {
+function providersApply(cfg, opts = {}) {
   refreshPaths()
-  let raw
-  try {
-    raw = fs.readFileSync(PROVIDERS_PATH, "utf8")
-  } catch (e) {
-    const error = e?.code === "ENOENT" ? "not found" : String(e?.message ?? e)
-    note(`cannot read ${PROVIDERS_PATH}: ${error}`, "warn")
-    return
-  }
-  let json
-  try {
-    json = JSON.parse(raw)
-  } catch {
-    note("providers.json unreadable; native providers left untouched", "error")
-    return
-  }
-  if (!json || !Array.isArray(json.providers)) return
-  const profiles = effectiveProfiles(cfg)
-  const applied = Object.assign(Object.create(null), cfg.applied)
-  const appliedHeaders = Object.assign(Object.create(null), cfg.appliedHeaders)
-  let changed = false
-  for (const p of json.providers) {
-    if (!p || typeof p !== "object" || typeof p.id !== "string") continue
-    const name =
-      cfg.excludeProviders.includes(p.id) ? "off" : wantedProfile(cfg, p.id)
-    const headers = {}
-    if (name && name !== "off") {
-      const form = resolveForm(profiles[name], wireOf(p))
-      if (form && form.ua) {
-        putHeader(headers, "User-Agent", form.ua)
-        for (const [k, v] of Object.entries(form.headers || {})) putHeader(headers, k, String(v))
-      }
-    }
-    const merged = { ...(p.headers ?? {}) }
-    const previous = Object.hasOwn(appliedHeaders, p.id) ? appliedHeaders[p.id] : {}
-    for (const [name, record] of Object.entries(previous ?? {})) {
-      const aliases = Object.keys(merged).filter((k) => k.toLowerCase() === name.toLowerCase())
-      // Remove owned aliases; a later manual alias wins over the saved original.
-      const owned = aliases.filter((k) => merged[k] === record.value)
-      if (owned.length) {
-        for (const k of owned) delete merged[k]
-        if (owned.length === aliases.length) Object.assign(merged, record.before)
-      }
-    }
-    // Legacy keys are already ours, so never capture their values as originals.
-    // Untracked aliases remain available to the new restoration ledger.
-    const legacy = Object.hasOwn(applied, p.id) && Array.isArray(applied[p.id]) ? applied[p.id] : []
-    if (!Object.hasOwn(appliedHeaders, p.id)) {
-      for (const k of legacy) delete merged[k]
-    }
-    const written = {}
-    for (const [k, v] of Object.entries(headers)) {
-      const before = Object.fromEntries(Object.entries(merged).filter(([n]) => n.toLowerCase() === k.toLowerCase()))
-      putHeader(merged, k, v)
-      written[k] = { value: v, before }
-    }
-    const before = JSON.stringify(p.headers ?? {})
-    if (Object.keys(merged).length) p.headers = merged
-    else delete p.headers
-    if (JSON.stringify(p.headers ?? {}) !== before) changed = true
-    const keys = Object.keys(headers)
-    if (keys.length) applied[p.id] = keys
-    else delete applied[p.id]
-    if (keys.length) appliedHeaders[p.id] = written
-    else delete appliedHeaders[p.id]
-  }
-  if (changed) {
+  const preserveRouting = opts?.preserveRouting === true
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let beforeStat
+    let raw
     try {
-      safeWriteJsonSync(PROVIDERS_PATH, json)
+      beforeStat = fs.statSync(PROVIDERS_PATH)
+      raw = fs.readFileSync(PROVIDERS_PATH, "utf8")
+    } catch (e) {
+      const error = e?.code === "ENOENT" ? "not found" : String(e?.message ?? e)
+      note(`cannot read ${PROVIDERS_PATH}: ${error}`, "warn")
+      return false
+    }
+    let json
+    try {
+      json = JSON.parse(raw)
+    } catch {
+      note("providers.json unreadable; native providers left untouched", "error")
+      return false
+    }
+    if (!json || !Array.isArray(json.providers)) return false
+    const profiles = effectiveProfiles(cfg)
+    const applied = Object.assign(Object.create(null), cfg.applied)
+    const appliedHeaders = Object.assign(Object.create(null), cfg.appliedHeaders)
+    const nextSkipped = Object.create(null)
+    let changed = false
+    for (const p of json.providers) {
+      if (!p || typeof p !== "object" || typeof p.id !== "string") continue
+      const name =
+        cfg.excludeProviders.includes(p.id) ? "off" : wantedProfile(cfg, p.id)
+      const headers = {}
+      if (name && name !== "off") {
+        const form = resolveForm(profiles[name], wireOf(p))
+        if (form && form.ua) {
+          putHeader(headers, "User-Agent", form.ua)
+          for (const [k, v] of Object.entries(form.headers || {})) putHeader(headers, k, String(v))
+        }
+      }
+      const merged = { ...(p.headers ?? {}) }
+      const previous = Object.hasOwn(appliedHeaders, p.id) ? appliedHeaders[p.id] : {}
+      for (const [hName, record] of Object.entries(previous ?? {})) {
+        const aliases = Object.keys(merged).filter((k) => k.toLowerCase() === hName.toLowerCase())
+        // Remove owned aliases; a later manual alias wins over the saved original.
+        const owned = aliases.filter((k) => merged[k] === record.value)
+        if (owned.length) {
+          for (const k of owned) delete merged[k]
+          if (owned.length === aliases.length) Object.assign(merged, record.before)
+        }
+      }
+      // Legacy keys are already ours, so never capture their values as originals.
+      // Untracked aliases remain available to the new restoration ledger.
+      const legacy = Object.hasOwn(applied, p.id) && Array.isArray(applied[p.id]) ? applied[p.id] : []
+      if (!Object.hasOwn(appliedHeaders, p.id)) {
+        for (const k of legacy) delete merged[k]
+      }
+      const isExplicitOverride =
+        !preserveRouting &&
+        Boolean(cfg.providerOverrides && Object.hasOwn(cfg.providerOverrides, p.id) && cfg.providerOverrides[p.id] !== "off")
+      const colliding = Object.keys(headers).filter((k) =>
+        Object.keys(merged).some((ek) => ek.toLowerCase() === k.toLowerCase()),
+      )
+      const written = {}
+      let appliedForProvider = false
+      if (colliding.length && !isExplicitOverride && cfg.overwriteUserHeaders !== true) {
+        nextSkipped[p.id] = colliding
+        note(`${p.id}: preserved user-configured header(s) (${colliding.join(", ")}); use per-provider override to replace`, "warn")
+      } else {
+        for (const [k, v] of Object.entries(headers)) {
+          const before = Object.fromEntries(Object.entries(merged).filter(([n]) => n.toLowerCase() === k.toLowerCase()))
+          putHeader(merged, k, v)
+          written[k] = { value: v, before }
+        }
+        appliedForProvider = Object.keys(headers).length > 0
+      }
+      const before = JSON.stringify(p.headers ?? {})
+      if (Object.keys(merged).length) p.headers = merged
+      else delete p.headers
+      if (JSON.stringify(p.headers ?? {}) !== before) changed = true
+      if (appliedForProvider) {
+        applied[p.id] = Object.keys(headers)
+        appliedHeaders[p.id] = written
+      } else {
+        delete applied[p.id]
+        delete appliedHeaders[p.id]
+      }
+    }
+    if (changed) {
       try {
-        lastProvidersMtime = fs.statSync(PROVIDERS_PATH).mtimeMs
+        const nowStat = fs.statSync(PROVIDERS_PATH)
+        if ((nowStat.mtimeMs !== beforeStat.mtimeMs || nowStat.size !== beforeStat.size) && attempt === 0) {
+          continue
+        }
       } catch {}
-      note(`rewrote headers of native providers per profile "${cfg.profile}"`)
-    } catch (e) {
-      note(`cannot write providers.json: ${e?.message ?? e}`, "error")
-      return
+      try {
+        safeWriteJsonSync(PROVIDERS_PATH, json)
+        note(`rewrote headers of native providers per profile "${preserveRouting ? "off" : cfg.profile}"`)
+      } catch (e) {
+        note(`cannot write providers.json: ${e?.message ?? e}`, "error")
+        return false
+      }
     }
+    skippedUserHeaders = nextSkipped
+    const ledgersChanged =
+      JSON.stringify(applied) !== JSON.stringify(cfg.applied ?? {}) ||
+      JSON.stringify(appliedHeaders) !== JSON.stringify(cfg.appliedHeaders ?? {})
+    if (ledgersChanged) saveCfg({ applied, appliedHeaders })
+    return changed
   }
-  const ledgersChanged =
-    JSON.stringify(applied) !== JSON.stringify(cfg.applied ?? {}) ||
-    JSON.stringify(appliedHeaders) !== JSON.stringify(cfg.appliedHeaders ?? {})
-  if (ledgersChanged) saveCfg({ applied, appliedHeaders })
-  try {
-    lastAppliedMtime = cache.mtime
-    lastProvidersMtime = fs.statSync(PROVIDERS_PATH).mtimeMs
-  } catch {}
-  if (changed) notifyProvidersChanged()
-  return changed
+  return false
 }
 
-function notifyProvidersChanged() {
-  // The Magpie host's existing auth event invalidates provider/catalog caches
-  // without modifying sign-ins or retiring the process serving this request.
-  if (/[\\/]plugin-host[\\/]host-[0-9a-f]{12}\.js$/i.test(process.argv[1] ?? "")) {
-    try {
-      // Bypass the redirected method while retaining the stdout stream's queue,
-      // so this frame cannot split an RPC line waiting for its remaining bytes.
-      providerNotification = new Promise((resolve, reject) => {
-        Writable.prototype.write.call(process.stdout, JSON.stringify({ event: "auth" }) + "\n", (error) => {
-          if (error) reject(error)
-          else resolve()
-        })
-      }).then(() => new Promise((resolve) => setTimeout(resolve, 25))).catch((error) => {
-        note(`cannot notify Magpie of provider changes: ${error.message}`, "warn")
-        notifyProviderListChanged()
-      })
-      return
-    } catch (e) {
-      note(`cannot notify Magpie of provider changes: ${e.message}`, "warn")
-    }
-  }
-  notifyProviderListChanged()
-}
-
-function notifyProviderListChanged() {
-  // Magpie invalidates its provider cache when the plugin-list stamp changes.
-  const listPath = path.join(path.dirname(PROVIDERS_PATH), "plugins.json")
-  try {
-    const stat = fs.statSync(listPath)
-    if (!stat.isFile()) return
-    const stamp = new Date(Math.max(Date.now(), Math.ceil(stat.mtimeMs) + 1))
-    fs.utimesSync(listPath, stat.atime, stamp)
-  } catch (e) {
-    if (e?.code !== "ENOENT") note(`cannot notify Magpie of provider changes: ${e?.message ?? e}`, "warn")
-  }
+function restoreNativeProvidersSync() {
+  const cfg = loadCfg()
+  const hasApplied =
+    Object.keys(cfg.applied || {}).length > 0 ||
+    Object.keys(cfg.appliedHeaders || {}).length > 0
+  if (!hasApplied) return false
+  return providersApply(
+    { ...cfg, profile: "off", providerOverrides: {}, excludeProviders: [] },
+    { preserveRouting: true },
+  )
 }
 
 // ---- logging ------------------------------------------------------------------
@@ -779,17 +785,6 @@ async function chatHeaders(msg, out) {
     if ((server === null || server === "external") && Date.now() - lastBindTry > 30000) {
       try {
         bindAttempt(false)
-      } catch {}
-    }
-    let provMtime = lastProvidersMtime
-    try {
-      provMtime = fs.statSync(PROVIDERS_PATH).mtimeMs
-    } catch {}
-    if (cache.mtime !== lastAppliedMtime || provMtime !== lastProvidersMtime) {
-      lastAppliedMtime = cache.mtime
-      lastProvidersMtime = provMtime
-      try {
-        providersApply(cfg)
       } catch {}
     }
     const providerID = String(msg?.message?.model?.providerID ?? msg?.provider?.info?.id ?? "")
@@ -988,10 +983,12 @@ function state() {
   const prov = providersForUi()
   return {
     plugin: "ua-switcher",
-    version: "1.9.3",
+    version: PKG_VERSION,
     profile: cfg.profile,
     excludeProviders: cfg.excludeProviders,
     providerOverrides: cfg.providerOverrides,
+    overwriteUserHeaders: cfg.overwriteUserHeaders === true,
+    skippedUserHeaders: { ...skippedUserHeaders },
     autoVersions: cfg.autoVersions !== false,
     port: server && typeof server === "object" ? server.port : cfg.port,
     configPath: CONFIG_PATH,
@@ -1047,16 +1044,55 @@ function json(obj, status = 200) {
   })
 }
 
+function actualServerPort(url) {
+  if (server && typeof server === "object" && server.port) return server.port
+  return url.port ? Number(url.port) : 80
+}
+
+function isLoopbackHostHeader(hostHeader, expectedPort) {
+  if (!hostHeader) return true
+  const h = hostHeader.trim().toLowerCase()
+  if (h === `127.0.0.1:${expectedPort}` || h === `localhost:${expectedPort}`) return true
+  if (expectedPort === 80 && (h === "127.0.0.1" || h === "localhost")) return true
+  return false
+}
+
+function magpieGatewayPort() {
+  try {
+    const raw = fs.readFileSync(path.join(path.dirname(PROVIDERS_PATH), "settings.json"), "utf8")
+    const p = JSON.parse(raw)?.port
+    if (Number.isInteger(p) && p > 0 && p <= 65535) return p
+  } catch {}
+  return 3425
+}
+
+function embeddedFrameAncestors() {
+  const mp = magpieGatewayPort()
+  const origins = [
+    "'self'",
+    "wails://localhost",
+    "http://wails.localhost",
+    `http://127.0.0.1:${mp}`,
+    `http://localhost:${mp}`,
+  ]
+  if (mp !== 3425) origins.push("http://127.0.0.1:3425", "http://localhost:3425")
+  return origins.join(" ")
+}
+
 function isSameOriginRequest(req, url) {
-  const host = (req.headers.get("host") || "").split(":")[0].toLowerCase()
-  if (host && host !== "127.0.0.1" && host !== "localhost") return false
+  const port = actualServerPort(url)
+  if (!isLoopbackHostHeader(req.headers.get("host"), port)) return false
   const secSite = (req.headers.get("sec-fetch-site") || "").toLowerCase()
   if (secSite && secSite !== "same-origin" && secSite !== "none") return false
   const origin = req.headers.get("origin")
   if (origin) {
     try {
-      const origHost = new URL(origin).hostname.toLowerCase()
+      const u = new URL(origin)
+      if (u.protocol !== "http:") return false
+      const origHost = u.hostname.toLowerCase()
       if (origHost !== "127.0.0.1" && origHost !== "localhost") return false
+      const origPort = u.port ? Number(u.port) : 80
+      if (origPort !== port) return false
     } catch {
       return false
     }
@@ -1066,9 +1102,10 @@ function isSameOriginRequest(req, url) {
 
 async function handle(req) {
   const url = new URL(req.url)
-  const host = (req.headers.get("host") || "").split(":")[0].toLowerCase()
+  const port = actualServerPort(url)
+  const hostOk = isLoopbackHostHeader(req.headers.get("host"), port)
   const origin = req.headers.get("origin")
-  const embeddedOrigin = (host === "127.0.0.1" || host === "localhost") && (!origin || origin === "null")
+  const embeddedOrigin = hostOk && (!origin || origin === "null")
   const uiRoute = /^\/_ua_ui\/([0-9a-f]{48})\/(.*)$/.exec(url.pathname)
   const cors = response => {
     const headers = new Headers(response.headers)
@@ -1086,7 +1123,15 @@ async function handle(req) {
     if (!embeddedOrigin) return json({ error: "invalid embedded origin" }, 403)
     // Navigation only. No CORS on bootstrap: an arbitrary opaque-origin
     // script cannot fetch the control capability from a public URL.
-    return new Response(null, { status: 302, headers: { location: `/_ua_ui/${uiCapability}/`, "cache-control": "no-store", "referrer-policy": "no-referrer" } })
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: `/_ua_ui/${uiCapability}/`,
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "Content-Security-Policy": `frame-ancestors ${embeddedFrameAncestors()}`,
+      },
+    })
   }
   if (uiRoute) {
     if (!embeddedOrigin) return json({ error: "invalid embedded origin" }, 403)
@@ -1104,6 +1149,22 @@ async function handle(req) {
   return handleUI(req, url, false)
 }
 
+function methodNotAllowed() {
+  return new Response(JSON.stringify({ ok: false, error: "method not allowed; use POST with Content-Type: application/json" }, null, 2) + "\n", {
+    status: 405,
+    headers: { "content-type": "application/json; charset=utf-8", Allow: "POST" },
+  })
+}
+
+function requireJsonPost(req) {
+  if (req.method !== "POST") return methodNotAllowed()
+  const ct = req.headers.get("content-type") || ""
+  if (!ct.toLowerCase().includes("application/json")) {
+    return json({ ok: false, error: "Content-Type must be application/json" }, 415)
+  }
+  return null
+}
+
 async function handleUI(req, url, embedded) {
   if (url.pathname === "/" && req.method === "GET") {
     return new Response(page(), {
@@ -1111,21 +1172,22 @@ async function handleUI(req, url, embedded) {
         "content-type": "text/html; charset=utf-8",
         ...(embedded ? { "referrer-policy": "no-referrer" } : { "X-Frame-Options": "DENY" }),
         "Content-Security-Policy":
-          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'" + (embedded ? ` ${url.origin}` : "; frame-ancestors 'none'"),
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'" +
+          (embedded ? ` ${url.origin}; frame-ancestors ${embeddedFrameAncestors()}` : "; frame-ancestors 'none'"),
       },
     })
   }
-  if (url.pathname === "/state") return json(state())
-  if (url.pathname === "/versions") return json(versionState(loadCfg()))
-  if ((url.pathname === "/versions/refresh" || url.pathname === "/fetch-versions") && req.method === "POST") {
+  if (url.pathname === "/state" && req.method === "GET") return json(state())
+  if (url.pathname === "/versions" && req.method === "GET") return json(versionState(loadCfg()))
+  if (url.pathname === "/versions/refresh" || url.pathname === "/fetch-versions") {
+    const bad = requireJsonPost(req)
+    if (bad) return bad
     const r = await fetchLatestVersions(true)
     return json(r, r.ok ? 200 : 502)
   }
-  if (url.pathname === "/config" && req.method === "POST") {
-    const ct = req.headers.get("content-type") || ""
-    if (!ct.toLowerCase().includes("application/json")) {
-      return json({ ok: false, error: "Content-Type must be application/json" }, 415)
-    }
+  if (url.pathname === "/config") {
+    const bad = requireJsonPost(req)
+    if (bad) return bad
     let body
     try {
       body = await req.json()
@@ -1141,6 +1203,10 @@ async function handleUI(req, url, embedded) {
         : effectiveProfiles(loadCfg())
       if ("excludeProviders" in body) patch.excludeProviders = cleanExcludes(body.excludeProviders)
       if ("providerOverrides" in body) patch.providerOverrides = cleanOverrides(body.providerOverrides, profiles)
+      if ("overwriteUserHeaders" in body) {
+        if (typeof body.overwriteUserHeaders !== "boolean") throw new Error("overwriteUserHeaders 必须是布尔值")
+        patch.overwriteUserHeaders = body.overwriteUserHeaders
+      }
       if ("versions" in body) patch.versions = cleanPins(body.versions)
       if ("autoVersions" in body) {
         if (typeof body.autoVersions !== "boolean") throw new Error("autoVersions 必须是布尔值")
@@ -1153,19 +1219,19 @@ async function handleUI(req, url, embedded) {
     const cfg = saveCfg(patch)
     try {
       providersApply(cfg)
-      await providerNotification
     } catch {}
     return json({ ok: true, state: state() })
   }
   const m = url.pathname.match(/^\/set\/([A-Za-z0-9._-]+)$/)
-  if (m && (req.method === "GET" || req.method === "POST")) {
+  if (m) {
+    const bad = requireJsonPost(req)
+    if (bad) return bad
     const name = m[1]
     const ok = name === "off" || Object.hasOwn(effectiveProfiles(loadCfg()), name)
     if (!ok) return json({ ok: false, error: `unknown profile: ${name}` }, 400)
     const cfg = saveCfg({ profile: name })
     try {
       providersApply(cfg)
-      await providerNotification
     } catch {}
     return json({ ok: true, profile: cfg.profile })
   }
@@ -1174,9 +1240,55 @@ async function handleUI(req, url, embedded) {
 }
 
 let bindRetryTimers = []
+let lifecycleHooked = false
 
 function clearBindRetries() {
   while (bindRetryTimers.length) clearTimeout(bindRetryTimers.pop())
+}
+
+function detachLifecycleHooks() {
+  if (!lifecycleHooked) return
+  lifecycleHooked = false
+  process.removeListener("exit", onProcessExit)
+  process.removeListener("SIGINT", onProcessSignal)
+  process.removeListener("SIGTERM", onProcessSignal)
+}
+
+function stop({ restore = false } = {}) {
+  clearBindRetries()
+  detachLifecycleHooks()
+  const wasOwner = Boolean(server && typeof server === "object")
+  if (wasOwner) {
+    try {
+      server.stop(true)
+    } catch {}
+  }
+  if (globalThis.__uaSwitcherServer === server) {
+    delete globalThis.__uaSwitcherServer
+  }
+  server = null
+  if (restore && wasOwner) {
+    try {
+      restoreNativeProvidersSync()
+    } catch {}
+  }
+}
+
+function onProcessExit() {
+  stop({ restore: true })
+}
+
+function onProcessSignal() {
+  stop({ restore: true })
+  process.exit(0)
+}
+
+function attachLifecycleHooks() {
+  if (lifecycleHooked) return
+  lifecycleHooked = true
+  process.on("exit", onProcessExit)
+  process.on("SIGINT", onProcessSignal)
+  process.on("SIGTERM", onProcessSignal)
 }
 
 function scheduleStartupBindRetries() {
@@ -1205,8 +1317,9 @@ function bindAttempt(scheduleRetries = true) {
     })
     globalThis.__uaSwitcherServer = server
     clearBindRetries()
+    attachLifecycleHooks()
     note(`web switcher ready at http://127.0.0.1:${server.port}`)
-    providersApply(loadCfg()) // listener exists before any native URL is changed
+    providersApply(loadCfg())
     return true
   } catch (e) {
     const isAddrInUse = e?.code === "EADDRINUSE" || /EADDRINUSE|address already in use|Failed to listen/i.test(e?.message ?? "")
@@ -1221,36 +1334,83 @@ function bindAttempt(scheduleRetries = true) {
 }
 
 function startServer() {
-  try {
-    if (globalThis.__uaSwitcherServer) globalThis.__uaSwitcherServer.stop(true)
-  } catch {}
-  server = null
+  stop({ restore: false })
   uiCapability = randomBytes(24).toString("hex")
   bindAttempt(true)
 }
 
-function persistedPagePort() {
+function validPort(port) {
+  return Number.isInteger(port) && port > 0 && port <= 65535
+}
+
+function escRe(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function isOwnPluginSpec(spec, pluginDir) {
+  if (typeof spec !== "string" || !spec) return false
+  const names = Array.from(
+    new Set([PKG_NAME, "magpie-ua-switcher", "@magpie-community/page-ua-switcher", "@magpie-community/middleware-ua-switcher"]),
+  )
+  for (const name of names) {
+    if (new RegExp(`^${escRe(name)}(?:@[^/]+)?$`).test(spec)) return true
+  }
+  if (/^(?:github:x1051445024\/magpie-ua-switcher(?:#.*)?|(?:git\+)?https:\/\/github\.com\/x1051445024\/magpie-ua-switcher(?:\.git)?(?:#.*)?)$/.test(spec)) {
+    return true
+  }
+  let target = spec
+  if (spec.startsWith("file://")) {
+    try {
+      target = fileURLToPath(spec)
+    } catch {
+      return false
+    }
+  }
   try {
-    const entries = JSON.parse(fs.readFileSync(path.join(path.dirname(PROVIDERS_PATH), "plugins.json"), "utf8")).plugins
-    if (!Array.isArray(entries)) return null
-    const pluginDir = fs.realpathSync(path.dirname(UI_HTML_PATH))
+    const realTarget = fs.realpathSync(target)
+    const realEntry = fs.realpathSync(path.join(pluginDir, "index.mjs"))
+    if (process.platform === "win32") {
+      return realTarget.toLowerCase() === pluginDir.toLowerCase() || realTarget.toLowerCase() === realEntry.toLowerCase()
+    }
+    return realTarget === pluginDir || realTarget === realEntry
+  } catch {
+    return false
+  }
+}
+
+function persistedPagePort() {
+  const listPath = path.join(path.dirname(PROVIDERS_PATH), "plugins.json")
+  let raw
+  try {
+    raw = fs.readFileSync(listPath, "utf8")
+  } catch {
+    return { found: false, port: null, fileExists: false }
+  }
+  try {
+    const entries = JSON.parse(raw).plugins
+    if (!Array.isArray(entries)) return { found: false, port: null, fileExists: true }
+    let pluginDir = PLUGIN_DIR
+    try {
+      pluginDir = fs.realpathSync(PLUGIN_DIR)
+    } catch {}
     for (const entry of entries) {
       if (entry?.off || typeof entry?.spec !== "string") continue
-      let own = /^(?:magpie-ua-switcher(?:@[^/]+)?|github:x1051445024\/magpie-ua-switcher(?:#.*)?|(?:git\+)?https:\/\/github\.com\/x1051445024\/magpie-ua-switcher(?:\.git)?(?:#.*)?)$/.test(entry.spec)
-      if (!own) {
-        try { own = fs.realpathSync(entry.spec) === pluginDir || fs.realpathSync(entry.spec) === fs.realpathSync(path.join(pluginDir, "index.mjs")) } catch {}
+      if (isOwnPluginSpec(entry.spec, pluginDir)) {
+        return {
+          found: true,
+          port: validPort(entry.options?.port) ? entry.options.port : DEFAULT_PORT,
+          fileExists: true,
+        }
       }
-      const port = entry.options?.port
-      if (own) return Number.isInteger(port) && port > 0 && port <= 65535 ? port : DEFAULT_PORT
     }
   } catch {}
-  return null
+  return { found: false, port: null, fileExists: true }
 }
 
 // ---- entry ------------------------------------------------------------------------
 
-export async function UASwitcherPlugin(input) {
-  const opts = arguments[1] || {}
+async function UASwitcherPlugin(input, options = {}) {
+  const opts = options && typeof options === "object" ? options : {}
   const client = input?.client ?? input
   if (client?.app?.log) {
     appLog = (message, level) => {
@@ -1259,11 +1419,8 @@ export async function UASwitcherPlugin(input) {
       } catch {}
     }
   }
-  if (useMagpieDir(input?.directory)) {
-    refreshPaths()
-  } else {
-    refreshPaths()
-  }
+  useMagpieDir(input?.directory)
+  refreshPaths()
   if (!process.env.UA_SWITCHER_CONFIG) {
     const from =
       adoptLegacy(CONFIG_PATH) ||
@@ -1285,15 +1442,36 @@ export async function UASwitcherPlugin(input) {
     note(`cannot write config: ${e?.message ?? e}`, "error")
   }
   try {
-    const port = persistedPagePort()
-    if (port !== null && port !== loadCfg().port) saveCfg({ port })
-    lastAppliedMtime = cache.mtime
-    providersApply(loadCfg())
+    const persisted = persistedPagePort()
+    if (persisted.found) {
+      if (persisted.port !== loadCfg().port) saveCfg({ port: persisted.port })
+    } else if (!persisted.fileExists && validPort(opts.port)) {
+      if (opts.port !== loadCfg().port) saveCfg({ port: opts.port })
+    }
   } catch {}
   // Non-page CLI hosts receive a random service port from Magpie. They must
   // neither take over the canonical listener nor retarget native providers.
-  if (Number.isInteger(opts.port) && opts.port > 0 && opts.port !== loadCfg().port) server = "auxiliary"
-  else startServer()
+  if (validPort(opts.port) && opts.port !== loadCfg().port) {
+    server = "auxiliary"
+  } else {
+    startServer()
+    if (server === "external") {
+      try {
+        providersApply(loadCfg())
+      } catch {}
+    }
+  }
   fetchLatestVersions().catch(() => {}) // stale-cache check; rewrites on change
   return { "chat.headers": chatHeaders }
 }
+
+export const _internal = {
+  readAsarPackageVersion,
+  stop,
+  restoreNativeProviders: restoreNativeProvidersSync,
+  persistedPagePort,
+  isSameOriginRequest,
+  embeddedFrameAncestors,
+}
+
+export default { id: "ua-switcher", server: UASwitcherPlugin }

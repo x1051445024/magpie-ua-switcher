@@ -70,6 +70,13 @@ curl -X POST http://127.0.0.1:3426/config -H "content-type: application/json" \
 }
 ```
 
+- `autoVersions` / `updateEveryHours` / `registry`：`codex`（`@openai/codex`）的 npm 自动更新开关、间隔小时数与自定义首选 registry。
+- `overwriteUserHeaders`：默认 `false`。全局切换时若供应商已手写冲突头（如自定义 `User-Agent`），保留用户原值并跳过改写；在单供应商覆盖中选择档案可显式替换并支持切回恢复。
+
+### 网络访问说明
+
+当 `autoVersions` 为 `true`（默认）时，插件每隔 `updateEveryHours`（默认 `24` 小时）向 `https://registry.npmjs.org`（失败回退至 `https://registry.npmmirror.com`）发起一次 `GET` 请求以获取最新 `@openai/codex` 版本。可在 `ua-switcher.json` 中设置 `"autoVersions": false` 关闭外网请求，或通过 `"registry"` 指定自定义源。
+
 ### 文件位置
 
 插件读取的 `providers.json` 与 `ua-switcher.json`（及 `-versions.json`）保存在 magpie 配置目录（优先 `input.directory`，否则 `$XDG_CONFIG_HOME/magpie`，再否则 `~/.config/magpie`）。可通过 `UA_SWITCHER_PROVIDERS` / `UA_SWITCHER_CONFIG` 环境变量覆盖。

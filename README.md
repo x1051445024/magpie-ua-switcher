@@ -93,6 +93,11 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 - `versions` — hand pins, e.g. `{"codex": "0.170.0"}`; always beats a fetched value.
 - `profiles` — custom profiles, merged over the built-ins.
 - `applied` / `appliedHeaders` / `sessionIds` — internal bookkeeping.
+- `overwriteUserHeaders` — default `false`. Global profile switches skip providers that already define colliding user headers (such as a custom `User-Agent`), unless overridden per provider in `providerOverrides` or this option is enabled.
+
+### Network access
+
+When `autoVersions` is `true` (default), the plugin sends `GET` requests at most once every `updateEveryHours` (default `24`) to `https://registry.npmjs.org` (falling back to `https://registry.npmmirror.com`) to check the latest `@openai/codex` version. Set `"autoVersions": false` in `ua-switcher.json` (or disable it via `/config`) to turn off outbound requests, or set `"registry"` to point to a custom mirror.
 
 ### Where the files are
 
