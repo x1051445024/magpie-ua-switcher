@@ -681,6 +681,10 @@
 
       <p class="section-desc" id="billing-status" style="margin-bottom:18px">Claude billing 兼容默认关闭。开启后跟随档案与排除规则，关闭可恢复原地址。</p>
 
+      <div id="off-notice" style="display:none;margin-bottom:16px;padding:10px 14px;border-radius:var(--radius-sm);background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);color:var(--text);font-size:0.86em;line-height:1.5">
+        <strong>ℹ️ 当前已选择「关闭」：</strong>插件已停止改写 User-Agent、请求头与 <code class="mono">metadata.user_id</code>，但请求仍会经过本插件（包含 Anthropic 工具 schema 兼容中间件 <code class="mono">schema.middleware.mjs</code>）。若希望请求完全不经过本插件，请前往 <strong>Magpie 插件管理</strong> 停用本插件（或仅禁用中间件：<code class="mono">magpie plugin options github:x1051445024/magpie-ua-switcher '{"disable":true}'</code>）。
+      </div>
+
       <div id="profile-grid" class="profile-grid">加载中...</div>
     </section>
 
@@ -841,7 +845,7 @@
       "off": {
         icon: ICONS["off"],
         wire: "Pass-Through",
-        desc: "清空插件注入的所有伪装头，100% 还原 Magpie 原生默认状态"
+        desc: "停止改写请求头与身份元数据并还原原生配置；注意请求仍会经过本插件，若不想经过请到 Magpie 插件管理中停用"
       },
       "claude-code": {
         icon: ICONS["claude-code"],
@@ -856,7 +860,7 @@
       "pi": {
         icon: ICONS["pi"],
         wire: "Dual Adaptive",
-        desc: "双形态自适应：对 Anthropic 端点呈现 claude-cli，对 OpenAI 端点呈现 pi"
+        desc: "双形态自适应：对 Anthropic 端点呈现 claude-cli（同步 pi-ai 真实版本），对 OpenAI 等端点呈现 pi/<ver>"
       },
       "zcode": {
         icon: ICONS["zcode"],
@@ -865,8 +869,8 @@
       },
       "opencode": {
         icon: ICONS["opencode"],
-        wire: "Bun Runtime",
-        desc: "模拟 opencode 默认 Bun 运行时 UA，自动附带进程级固定会话三件套 (ses_<64hex>)"
+        wire: "OpenCode CLI",
+        desc: "模拟官方 OpenCode v2 CLI（opencode/latest/<ver>/cli），自动同步 npm 版本并附带进程级固定会话头"
       },
       "antigravity": {
         icon: ICONS["antigravity"],
@@ -927,10 +931,11 @@
         values: {
           "claude-code": { inUse: "2.1.310", source: "builtin", npm: "@anthropic-ai/claude-code", npmLatest: "2.1.310" },
           "codex": { inUse: "0.164.0", source: "builtin", npm: "@openai/codex", npmLatest: "0.164.0" },
-          "pi": { inUse: "2.1.75", source: "builtin", npm: null, npmLatest: null },
+          "pi": { inUse: "1.7.0", source: "builtin", npm: "@earendil-works/pi-ai", npmLatest: "1.7.0" },
+          "piClaude": { inUse: "2.1.322", source: "builtin", npm: "@earendil-works/pi-ai#anthropic-messages.js", npmLatest: "2.1.322" },
+          "opencode": { inUse: "2.4.2", source: "builtin", npm: "@opencode/cli", npmLatest: "2.4.2" },
           "zcode": { inUse: "3.16.3", source: "builtin", npm: null, npmLatest: null },
           "aiSdk": { inUse: "3.0.81", source: "builtin", npm: null, npmLatest: null },
-          "bun": { inUse: "1.4.4", source: "builtin", npm: null, npmLatest: null },
           "antigravity": { inUse: "2.26.0", source: "detected", npm: null, npmLatest: null }
         }
       },
@@ -939,9 +944,9 @@
         "off": { ua: "Magpie default upstream headers (no rewrite)" },
         "claude-code": { ua: "claude-cli/2.1.310 (external, cli)" },
         "codex": { ua: "codex_cli_rs/0.164.0 (Windows NT 10.0; Win64; x64) responses=experimental" },
-        "pi": { ua: "claude-cli/2.1.75 (Anthropic) | pi/2.1.75 (OpenAI)" },
+        "pi": { ua: "claude-cli/2.1.322 (Anthropic) | pi/1.7.0 (win32; node/v22.14.0; x64) (OpenAI)" },
         "zcode": { ua: "ZCode/3.16.3 ai-sdk/anthropic/3.0.81 (Windows; AMD64)" },
-        "opencode": { ua: "Bun/1.4.4 (+https://github.com/yetone/magpie)" },
+        "opencode": { ua: "opencode/latest/2.4.2/cli" },
         "antigravity": { ua: "antigravity/hub/2.26.0 (aidev_client; Windows NT 10.0)" }
       },
       customProfiles: {},
@@ -1017,9 +1022,9 @@
       const v = (k, def) => (verMap[k] && verMap[k].inUse) || def;
       if (id === "claude-code") return `claude-cli/${v("claude-code", "2.1.310")} (external, cli)`;
       if (id === "codex") return `codex_cli_rs/${v("codex", "0.164.0")} (...)`;
-      if (id === "pi") return `claude-cli/${v("pi", "2.1.75")} | pi (...)`;
+      if (id === "pi") return `claude-cli/${v("piClaude", "2.1.322")} (Anthropic) | pi/${v("pi", "1.7.0")} (...) (OpenAI)`;
       if (id === "zcode") return `ZCode/${v("zcode", "3.16.3")} ai-sdk/anthropic/${v("aiSdk", "3.0.81")}`;
-      if (id === "opencode") return `Bun/${v("bun", "1.4.4")} + x-opencode-session-id`;
+      if (id === "opencode") return `opencode/latest/${v("opencode", "2.4.2")}/cli`;
       if (id === "antigravity") return `antigravity/hub/${v("antigravity", "2.26.0")} (aidev_client; ...)`;
       return id;
     }
@@ -1040,6 +1045,8 @@
       }
       $("#port-label").textContent = "127.0.0.1:" + (S.port || 3426);
       $("#active-pill").textContent = S.profile || "off";
+      const offNotice = $("#off-notice");
+      if (offNotice) offNotice.style.display = S.profile === "off" ? "block" : "none";
       $("#sw-metadata").checked = S.injectMetadata !== false;
       $("#sw-billing").checked = S.claudeBilling === true;
       const billing = S.billing || { providers: [], unavailable: {} };

@@ -26,6 +26,7 @@ import os from "node:os"
 import path from "node:path"
 import { randomBytes, randomUUID } from "node:crypto"
 import { Writable } from "node:stream"
+import { gunzipSync } from "node:zlib"
 import {
   adoptLegacy,
   besideConfig,
@@ -83,17 +84,19 @@ function refreshPaths() {
 const DEFAULT_PORT = 3426
 
 // Client versions the UA strings name. Built-ins are the floor; codex /
-// claude-code / aiSdk refresh themselves from npm in the background (see
-// fetchLatestVersions), and "versions" in the config pins any key by hand —
-// a pin always beats a fetched value. pi and zcode ship no registry to read,
-// so they move only when bumped here or pinned.
+// claude-code / pi / opencode refresh themselves from npm in the background
+// (see fetchLatestVersions), and piClaude is extracted from @earendil-works/pi-ai's
+// tarball; "versions" in the config pins any key by hand — a pin always beats a
+// fetched value. zcode and aiSdk ship no public npm package to track, so they
+// move only when bumped here or pinned.
 const DEFAULT_VERSIONS = {
   codex: "0.164.0",
   "claude-code": "2.1.310",
-  pi: "2.1.75", // the claude-cli identity pi presents on Anthropic-style APIs
+  pi: "1.7.0", // pi's own CLI/SDK version (OpenAI / non-Anthropic UA)
+  piClaude: "2.1.322", // claude-cli version pi presents on Anthropic-style APIs (from @earendil-works/pi-ai)
+  opencode: "2.4.2", // OpenCode CLI release version (opencode/latest/<ver>/cli)
   zcode: "3.16.3",
   aiSdk: "3.0.81", // the ai-sdk suffix ZCode's UA carries
-  bun: "1.4.4", // the Bun runtime version opencode's binary reports as its UA
   antigravity: "2.26.0", // Antigravity Hub release; also probed from the local install
 }
 
@@ -103,15 +106,21 @@ const DEFAULT_VERSIONS = {
 const NPM_PACKAGES = {
   codex: "@openai/codex",
   "claude-code": "@anthropic-ai/claude-code",
+  pi: "@earendil-works/pi-ai",
+  opencode: "@opencode/cli",
+}
+const VERSION_NPM_LABELS = {
+  ...NPM_PACKAGES,
+  piClaude: "@earendil-works/pi-ai#anthropic-messages.js",
 }
 const REGISTRIES = ["https://registry.npmjs.org", "https://registry.npmmirror.com"]
 
 // codex and pi build their UA's OS segment from the machine they run on, so
 // the switcher does the same instead of naming one fixed machine. codex is
 // Rust and names arches the Rust way (x64 → x86_64).
-// opencode sends no User-Agent of its own (the Bun runtime's default rides
-// along); its identity is the session header trio below. Persist the ids across
-// host reloads so cache notification does not trigger another header rewrite.
+// opencode v2 identifies as `opencode/<channel>/<version>/<client>` alongside its
+// session headers; persist the session id across host reloads so cache
+// notification does not trigger another header rewrite.
 function newOpencodeSessionId() {
   try {
     return `ses_${randomBytes(32).toString("hex")}`
@@ -213,7 +222,7 @@ function builtinProfiles(V, sessionIds = {}) {
       label: "pi（按协议自动）",
       forms: {
         anthropic: {
-          ua: `claude-cli/${V.pi}`,
+          ua: `claude-cli/${V.piClaude}`,
           headers: {
             any: { "x-app": "cli" },
             anthropic: {
@@ -224,33 +233,38 @@ function builtinProfiles(V, sessionIds = {}) {
           },
         },
         openai: {
-          ua: `pi (${os.platform()} ${os.release()}; ${os.arch()})`,
+          ua: `pi/${V.pi} (${os.platform()}; node/v22.14.0; ${os.arch()})`,
           headers: {
             any: { originator: "pi" },
             openai: { "OpenAI-Beta": "responses=experimental" },
           },
         },
         default: {
-          ua: `pi (${os.platform()} ${os.release()}; ${os.arch()})`,
+          ua: `pi/${V.pi} (${os.platform()}; node/v22.14.0; ${os.arch()})`,
           headers: { any: { originator: "pi" } },
         },
       },
     },
     opencode: {
       label: "opencode",
-      ua: `Bun/${V.bun}`,
+      ua: `opencode/latest/${V.opencode}/cli`,
       headers: {
         // The real client only injects X-Title/HTTP-Referer/X-Source on a
-        // handful of official providers; on custom baseURLs just the session
-        // headers ride along. We send all of them so relays can recognize us.
-        any: {
-          "HTTP-Referer": "https://opencode.ai/",
-          "X-Title": "opencode",
-          "X-Source": "opencode",
-          "x-opencode-session-id": sessionIds.opencode ?? OPENCODE_SESSION_ID,
-          "X-Session-Id": sessionIds.opencode ?? OPENCODE_SESSION_ID,
-          "x-session-affinity": sessionIds.opencode ?? OPENCODE_SESSION_ID,
-        },
+        // handful of official providers; on custom baseURLs the v2 UA and
+        // session headers ride along. We send all of them so relays can recognize us.
+        any: (() => {
+          const sid = sessionIds.opencode ?? OPENCODE_SESSION_ID
+          return {
+            "HTTP-Referer": "https://opencode.ai/",
+            "X-Title": "opencode",
+            "X-Source": "opencode",
+            "x-opencode-session-id": sid,
+            "x-opencode-session": sid,
+            "x-opencode-client": "cli",
+            "X-Session-Id": sid,
+            "x-session-affinity": sid,
+          }
+        })(),
       },
     },
     antigravity: {
@@ -533,12 +547,54 @@ function detectAntigravityVersion() {
 
 // ---- auto-update from npm -------------------------------------------------------
 
+const MAX_PI_TARBALL_GZ = 10 * 1024 * 1024
+const MAX_PI_TARBALL_TAR = 32 * 1024 * 1024
+
+// Extract Pi's Anthropic Stealth `claudeCodeVersion` from @earendil-works/pi-ai's
+// npm tarball (`package/dist/api/anthropic-messages.js`) with bounded memory.
+export function extractPiClaudeVersionFromTarball(gzBuffer) {
+  try {
+    if (!(gzBuffer instanceof Uint8Array) || gzBuffer.length === 0 || gzBuffer.length > MAX_PI_TARBALL_GZ) return null
+    let tar
+    try {
+      tar = gunzipSync(gzBuffer, { maxOutputLength: MAX_PI_TARBALL_TAR })
+    } catch (e) {
+      if (e?.code === "ERR_BUFFER_TOO_LARGE" || /maxOutputLength/i.test(String(e?.message ?? ""))) return null
+      tar = gunzipSync(gzBuffer)
+    }
+    if (!tar || tar.length > MAX_PI_TARBALL_TAR) return null
+    let off = 0
+    while (off + 512 <= tar.length) {
+      const rawName = tar.subarray(off, off + 100).toString("utf8").replace(/\0.*$/, "")
+      if (!rawName) break
+      const prefix = tar.subarray(off + 345, off + 500).toString("utf8").replace(/\0.*$/, "")
+      const entryName = prefix ? `${prefix}/${rawName}` : rawName
+      const sizeText = tar.subarray(off + 124, off + 136).toString("utf8").replace(/\0.*$/, "").trim()
+      const size = sizeText ? parseInt(sizeText, 8) : 0
+      if (!Number.isFinite(size) || size < 0) break
+      off += 512
+      if (off + size > tar.length) break
+      if (entryName === "package/dist/api/anthropic-messages.js" || entryName.endsWith("/dist/api/anthropic-messages.js")) {
+        const txt = tar.subarray(off, off + size).toString("utf8")
+        const m = /\bclaudeCodeVersion\s*=\s*["'](\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,24})?)["']/.exec(txt)
+        return m && VERSION_RE.test(m[1]) ? m[1] : null
+      }
+      off += Math.ceil(size / 512) * 512
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 async function fetchLatestVersions(force = false) {
   const cfg = loadCfg()
   if (!cfg.autoVersions && !force) return { ok: false, reason: "disabled" }
   const cache = loadFetchedVersions()
   const everyMs = cfg.updateEveryHours * 3600_000
-  if (!force && Date.now() - cache.fetched < everyMs) return { ok: true, cached: true }
+  const missingAutoKey =
+    Object.keys(NPM_PACKAGES).some((k) => !cache.versions[k]) || !cache.versions.piClaude
+  if (!force && !missingAutoKey && Date.now() - cache.fetched < everyMs) return { ok: true, cached: true }
 
   const registries = cfg.registry ? [cfg.registry, ...REGISTRIES] : REGISTRIES
   const got = {}
@@ -551,6 +607,19 @@ async function fetchLatestVersions(force = false) {
         const v = typeof j?.version === "string" ? j.version.trim() : ""
         if (VERSION_RE.test(v)) {
           got[key] = v
+          if (key === "pi" && (force || cache.versions.pi !== v || !VERSION_RE.test(cache.versions.piClaude))) {
+            const tarballUrl = typeof j?.dist?.tarball === "string" ? j.dist.tarball.trim() : ""
+            if (/^https?:\/\//.test(tarballUrl)) {
+              try {
+                const tb = await fetch(tarballUrl, { signal: AbortSignal.timeout(12000) })
+                const cl = Number(tb.headers.get("content-length") || 0)
+                if (tb.ok && (!Number.isFinite(cl) || cl <= MAX_PI_TARBALL_GZ)) {
+                  const extracted = extractPiClaudeVersionFromTarball(Buffer.from(await tb.arrayBuffer()))
+                  if (extracted) got.piClaude = extracted
+                }
+              } catch {}
+            }
+          }
           break
         }
       } catch {}
@@ -583,7 +652,7 @@ function versionState(cfg) {
     values[k] = {
       inUse: inUse[k],
       source,
-      npm: NPM_PACKAGES[k] ?? null,
+      npm: VERSION_NPM_LABELS[k] ?? null,
       default: DEFAULT_VERSIONS[k],
     }
   }
@@ -1192,7 +1261,9 @@ function state() {
     const oai = resolveForm(p, "openai")
     const def = resolveForm(p, "other")
     resolvedProfiles[id] = {
-      ua: anthro?.ua || oai?.ua || def?.ua || "",
+      ua: p.forms
+        ? [anthro?.ua && `${anthro.ua} (Anthropic)`, oai?.ua && `${oai.ua} (OpenAI)`].filter(Boolean).join(" | ") || def?.ua || ""
+        : anthro?.ua || oai?.ua || def?.ua || "",
       isDual: Boolean(p.forms),
       headers: {
         any: (p.headers && p.headers.any) || (p.forms && p.forms.default && p.forms.default.headers && p.forms.default.headers.any) || {},

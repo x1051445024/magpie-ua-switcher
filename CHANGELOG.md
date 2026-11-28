@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.9.4 - 2026-11-29
+
+**升级 Pi 双形态与 OpenCode v2 档案、完善 npm 版本自动同步及停用直通提示 / Update Pi dual-form and OpenCode v2 profiles, npm version sync, and pass-through notice**
+
+### 中文
+
+- 更新 `pi` 双形态档案：Anthropic 协议使用 `claude-cli/<piClaude>`（默认 `2.1.322`），OpenAI / Responses 协议使用 `pi/<pi>`（默认 `1.7.0`）；新增 `@earendil-works/pi-ai` npm 自动追踪，并从包内 `anthropic-messages.js` 解析 `claudeCodeVersion`（`extractPiClaudeVersionFromTarball`，含 10 MiB gz / 32 MiB tar 体积上限与解析失败回落机制）。
+- 升级 `opencode` 档案至 OpenCode v2 格式（`opencode/latest/<ver>/cli`，默认 `2.4.2`，附带 `x-opencode-session` 与 `x-opencode-client: cli`），移除旧版 `Bun/1.4.4` 模拟及 `bun` 版本键，并接入 `@opencode/cli` npm 自动同步。
+- 修复 `fetchLatestVersions` 升级缓存判断：当 `ua-switcher-versions.json` 缺少新增自动追踪键（如 `pi`、`piClaude`、`opencode`）时立即触发同步，不再因 24 小时冷却期回落显示「官方内置」。
+- 控制页新增 `#off-notice` 警告横幅，并在 `off` 档案说明与中英文 `README` 中明确「停用（直通）」仍保留工具 schema 中间件，彻底关闭需到 Magpie 插件管理页停用。
+- 验证：5 组隔离自检合计 **496 项检查**全部通过（`selftest.mjs` 361、`selftest-claude-billing.mjs` 50、`selftest-claude-prefill.mjs` 37、`selftest-claude-transport.mjs` 22、`selftest-page.mjs` 26）。
+
+### English
+
+- Updated the `pi` dual-form profile (`claude-cli/<piClaude>` defaulting to `2.1.322` on Anthropic, `pi/<pi>` defaulting to `1.7.0` on OpenAI/Responses) with automatic npm tracking via `@earendil-works/pi-ai` and tarball extraction (`extractPiClaudeVersionFromTarball` reading `anthropic-messages.js` with 10 MiB gz / 32 MiB tar caps and safe fallback).
+- Upgraded the `opencode` profile to OpenCode v2 (`opencode/latest/<ver>/cli`, defaulting to `2.4.2`, with `x-opencode-session` and `x-opencode-client: cli`), replacing the legacy `Bun/1.4.4` UA and removing the `bun` version key while tracking `@opencode/cli` on npm.
+- Fixed `fetchLatestVersions` upgrade cache handling so newly added npm-tracked keys missing from `ua-switcher-versions.json` trigger an immediate refresh rather than waiting up to 24 hours.
+- Added the `#off-notice` banner in `ui.html` and clarified in `README.md` / `README.zh-CN.md` that `off` pass-through leaves the tool-schema middleware active unless the plugin is disabled in Magpie.
+- Validation: all **496 checks** across the 5 isolated selftest suites passed (`selftest.mjs`: 361, `selftest-claude-billing.mjs`: 50, `selftest-claude-prefill.mjs`: 37, `selftest-claude-transport.mjs`: 22, `selftest-page.mjs`: 26).
+
 ## 1.9.3 - 2026-11-26
 
 **补全混线与 billing 转发路径下的 Anthropic 请求头，修复空 `responses` 字段协议误判 (Issue #6) / Supplement Anthropic headers on billing transport and fix empty `responses` wire detection (Issue #6)**

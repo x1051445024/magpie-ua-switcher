@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
+import { gzipSync } from "node:zlib"
 
 const taskTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ua-switcher-selftest-"))
 const cfgPath = path.join(taskTestRoot, "ua-switcher.json")
@@ -92,10 +93,11 @@ eq("claude-code openai no dangerous-direct-browser-access", "anthropic-dangerous
 
 // pi dual form
 await fetch(base + "/set/pi", { method: "POST" })
-eq("pi anthropic ua", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.75")
+eq("pi anthropic ua", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
 h = await apply("any", "@ai-sdk/openai")
-eq("pi openai ua shape", /^pi \(.+; .+\)$/.test(h["User-Agent"] ?? ""), true)
+eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("pi openai originator", h["originator"], "pi")
+eq("pi openai beta", h["OpenAI-Beta"], "responses=experimental")
 
 // zcode profile & default exclusion
 await fetch(base + "/set/zcode", { method: "POST" })
@@ -131,6 +133,10 @@ let vs = await (await fetch(base + "/versions")).json()
 eq("versions endpoint inUse", vs.values.codex.inUse, "9.9.9")
 eq("versions endpoint source", vs.values.codex.source, "pinned")
 eq("versions endpoint npm mapping", vs.values.codex.npm, "@openai/codex")
+eq("versions endpoint pi", [vs.values.pi.inUse, vs.values.pi.npm], ["1.7.0", "@earendil-works/pi-ai"])
+eq("versions endpoint piClaude", [vs.values.piClaude.inUse, vs.values.piClaude.npm], ["2.1.322", "@earendil-works/pi-ai#anthropic-messages.js"])
+eq("versions endpoint opencode", [vs.values.opencode.inUse, vs.values.opencode.npm], ["2.4.2", "@opencode/cli"])
+eq("versions endpoint drops bun", "bun" in vs.values, false)
 eq("versions endpoint zcode has no npm", vs.values.zcode.npm, null)
 // Keep the current ownership ledger when changing a user setting.
 const cfgUnpinned = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
@@ -428,28 +434,34 @@ eq("config deletes custom profiles", rc.j.state.customProfiles, {})
 rc = await postCfg({ versions: { pi: "2.2.0" } })
 eq("config saves pi pin", rc.j.ok, true)
 await fetch(base + "/set/pi", { method: "POST" })
-eq("pinned pi version wins", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.2.0")
-rc = await postCfg({ versions: { pi: "" } })
-eq("config clears pi pin", rc.j.ok, true)
+eq("pinned pi version wins on openai", String((await apply("any", "@ai-sdk/openai"))["User-Agent"]).startsWith("pi/2.2.0 ("), true)
+eq("pi anthropic keeps piClaude while only pi is pinned", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
+rc = await postCfg({ versions: { piClaude: "2.2.0" } })
+eq("config saves piClaude pin", rc.j.ok, true)
+eq("pinned piClaude version wins on anthropic", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.2.0")
+rc = await postCfg({ versions: { pi: "", piClaude: "" } })
+eq("config clears pi and piClaude pins", rc.j.ok, true)
 
-// opencode profile: Bun runtime UA + opencode identity/session headers
+// opencode profile: OpenCode v2 CLI UA + opencode identity/session headers
 await fetch(base + "/set/opencode", { method: "POST" })
 h = await apply("any", "@ai-sdk/anthropic")
-eq("opencode ua", h["User-Agent"], "Bun/1.4.4")
+eq("opencode ua", h["User-Agent"], "opencode/latest/2.4.2/cli")
 eq("opencode referer", h["HTTP-Referer"], "https://opencode.ai/")
 eq("opencode x-title", h["X-Title"], "opencode")
 eq("opencode x-source", h["X-Source"], "opencode")
 const sid = h["x-opencode-session-id"]
 eq("opencode session id shape", /^ses_[0-9a-f]{64}$/.test(sid ?? ""), true)
 eq("opencode session id shared", [h["X-Session-Id"], h["x-session-affinity"]], [sid, sid])
+eq("opencode v2 session and client headers", [h["x-opencode-session"], h["x-opencode-client"]], [sid, "cli"])
 h = await apply("any", "@ai-sdk/openai")
 eq("opencode session id stable across requests", h["x-opencode-session-id"], sid)
-rc = await postCfg({ versions: { bun: "9.9.9" } })
-eq("opencode bun pin accepted", rc.j.ok, true)
+rc = await postCfg({ versions: { opencode: "9.9.9" } })
+eq("opencode pin accepted", rc.j.ok, true)
 h = await apply("any", "@ai-sdk/anthropic")
-eq("opencode pinned bun ua", h["User-Agent"], "Bun/9.9.9")
-rc = await postCfg({ versions: { bun: "" } })
-eq("opencode bun pin cleared", rc.j.ok, true)
+eq("opencode pinned ua", h["User-Agent"], "opencode/latest/9.9.9/cli")
+rc = await postCfg({ versions: { opencode: "" } })
+eq("opencode pin cleared", rc.j.ok, true)
+eq("removed bun version key rejected", (await postCfg({ versions: { bun: "1.4.4" } })).status, 400)
 
 // antigravity profile: Hub UA only, cl= only for known builds
 await fetch(base + "/set/antigravity", { method: "POST" })
@@ -511,7 +523,7 @@ const writeProviders = (mutate) => {
 
 // Keep the existing legacy-format ownership cases on a pre-2.1.78 client.
 const versionsBeforeMetadata = cfgDoc().versions
-await postCfg({ excludeProviders: ["zcode"], providerOverrides: {}, injectMetadata: true, versions: { "claude-code": "2.1.77" } })
+await postCfg({ excludeProviders: ["zcode"], providerOverrides: {}, injectMetadata: true, versions: { "claude-code": "2.1.77", piClaude: "2.1.75" } })
 await setProfile("claude-code")
 const USER_ID = /^user_[0-9a-f]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$/
 eq("extraBody carries a Claude Code user_id", USER_ID.test(uidOf("p-anthropic")), true)
@@ -751,14 +763,13 @@ eq("a later major version keeps modern encoding", jsonIdOf("p-anthropic")?.sessi
 await postCfg({ versions: { "claude-code": "" } })
 eq("the default Claude Code version uses modern encoding", jsonIdOf("p-anthropic")?.device_id ?? null, modernIdentity?.device_id ?? "missing")
 await setProfile("pi")
-eq("pi's older Anthropic version keeps legacy encoding", uidOf("p-anthropic"), legacyIdentity)
-await postCfg({ versions: { pi: "2.1.78" } })
-eq("a modern pi pin selects modern encoding", jsonIdOf("p-anthropic"), modernIdentity)
-await postCfg({ versions: { pi: "" } })
+eq("pi's default Anthropic version uses modern encoding", jsonIdOf("p-anthropic"), modernIdentity)
+await postCfg({ versions: { piClaude: "2.1.75" } })
+eq("a legacy piClaude pin selects legacy encoding", uidOf("p-anthropic"), legacyIdentity)
 await setProfile("claude-code")
 await postCfg({ providerOverrides: { "p-anthropic": "pi" } })
 eq("provider override selects its own legacy encoding", uidOf("p-anthropic"), legacyIdentity)
-await postCfg({ providerOverrides: {} })
+await postCfg({ providerOverrides: {}, versions: { piClaude: "" } })
 eq("clearing the override restores modern encoding", jsonIdOf("p-anthropic"), modernIdentity)
 
 // The effective, case-insensitive UA wins over the global version pin.
@@ -1020,6 +1031,11 @@ eq("mw conflicting anyOf branch count", mr.tools[0].input_schema.properties.mode
   const forbidden = fakeCard("x", "X", "U", [{ k: "Authorization", v: "Bearer x" }])
   eq("ui: strict still throws on a protected header", (() => { try { readCpCard(forbidden, true); return "no throw"; } catch (e) { return /受保护/.test(e.message) ? "throws" : e.message; } })(), "throws")
   eq("ui: a snapshot keeps the row and stays quiet", (() => { const r = readCpCard(forbidden, false); return [r.rows.length, JSON.stringify(r.obj.headers ?? null)].join(",") })(), "1,null")
+  eq("ui: includes off-notice banner", ui.includes('id="off-notice"'), true)
+  eq("ui: off-notice mentions middleware", ui.includes("schema.middleware.mjs"), true)
+  eq("ui: off-notice mentions Magpie plugin management", ui.includes("Magpie 插件管理"), true)
+  eq("ui: toggles off-notice when profile is off", /offNotice\.style\.display\s*=\s*S\.profile\s*===\s*"off"\s*\?\s*"block"\s*:\s*"none"/.test(ui), true)
+  eq("ui: off profile desc warns about pass-through", ui.includes("停止改写请求头与身份元数据"), true)
 }
 
 // --- paths.mjs: magpie's folder as appdir.Config() decides it ---
@@ -1089,6 +1105,133 @@ fs.rmSync(ptmp, { recursive: true, force: true })
     eq("the cache re-arms behind that read", reads, 0)
   } finally {
     fs.readFileSync = realRead
+  }
+}
+
+// --- extractPiClaudeVersionFromTarball & POST /fetch-versions (offline mock registry) ---
+{
+  const { extractPiClaudeVersionFromTarball } = await import("./index.mjs")
+  const makeTarGz = (files) => {
+    const chunks = []
+    for (const f of files) {
+      const data = Buffer.from(f.content, "utf8")
+      const hdr = Buffer.alloc(512, 0)
+      hdr.write(f.name, 0, Math.min(Buffer.byteLength(f.name), 100), "utf8")
+      hdr.write("0000644\0", 100, "ascii")
+      hdr.write("0000000\0", 108, "ascii")
+      hdr.write("0000000\0", 116, "ascii")
+      hdr.write(data.length.toString(8).padStart(11, "0") + "\0", 124, "ascii")
+      hdr.write("00000000000\0", 136, "ascii")
+      hdr.write("        ", 148, "ascii")
+      hdr.write("0", 156, "ascii")
+      hdr.write("ustar\0", 257, "ascii")
+      hdr.write("00", 263, "ascii")
+      let sum = 0
+      for (let i = 0; i < 512; i++) sum += hdr[i]
+      hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii")
+      chunks.push(hdr, data)
+      const rem = data.length % 512
+      if (rem) chunks.push(Buffer.alloc(512 - rem, 0))
+    }
+    chunks.push(Buffer.alloc(1024, 0))
+    return gzipSync(Buffer.concat(chunks))
+  }
+
+  eq(
+    "tarball extractor parses double-quoted claudeCodeVersion",
+    extractPiClaudeVersionFromTarball(
+      makeTarGz([
+        { name: "package/package.json", content: '{"name":"@earendil-works/pi-ai"}' },
+        { name: "package/dist/api/anthropic-messages.js", content: 'const claudeCodeVersion = "2.1.322";\n' },
+      ]),
+    ),
+    "2.1.322",
+  )
+  eq(
+    "tarball extractor parses single-quoted prerelease claudeCodeVersion",
+    extractPiClaudeVersionFromTarball(
+      makeTarGz([{ name: "package/dist/api/anthropic-messages.js", content: "const claudeCodeVersion = '2.2.0-beta.1'\n" }]),
+    ),
+    "2.2.0-beta.1",
+  )
+  eq(
+    "tarball extractor returns null when anthropic-messages.js is absent",
+    extractPiClaudeVersionFromTarball(makeTarGz([{ name: "package/package.json", content: "{}" }])),
+    null,
+  )
+  eq("tarball extractor rejects corrupt non-gzip bytes", extractPiClaudeVersionFromTarball(Buffer.from("not-gzip")), null)
+  eq("tarball extractor rejects empty buffer and null", [extractPiClaudeVersionFromTarball(Buffer.alloc(0)), extractPiClaudeVersionFromTarball(null)], [null, null])
+  eq("tarball extractor rejects oversized buffer", extractPiClaudeVersionFromTarball(Buffer.alloc(10 * 1024 * 1024 + 1)), null)
+
+  let failTarball = false
+  let mockBase = ""
+  const mockServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const p = new URL(req.url).pathname
+      const j = (obj) => new Response(JSON.stringify(obj), { headers: { "content-type": "application/json" } })
+      if (p === "/@openai/codex/latest") return j({ version: "0.170.0" })
+      if (p === "/@anthropic-ai/claude-code/latest") return j({ version: "2.1.350" })
+      if (p === "/@opencode/cli/latest") return j({ version: "2.5.0" })
+      if (p === "/@earendil-works/pi-ai/latest") {
+        return failTarball
+          ? j({ version: "1.9.0", dist: { tarball: `${mockBase}/pi-fail.tgz` } })
+          : j({ version: "1.8.0", dist: { tarball: `${mockBase}/pi-ok.tgz` } })
+      }
+      if (p === "/pi-ok.tgz") {
+        const body = makeTarGz([{ name: "package/dist/api/anthropic-messages.js", content: 'export const claudeCodeVersion = "2.9.99";\n' }])
+        return new Response(body, { headers: { "content-type": "application/gzip", "content-length": String(body.length) } })
+      }
+      if (p === "/pi-fail.tgz") return new Response("boom", { status: 500 })
+      return new Response("not found", { status: 404 })
+    },
+  })
+  mockBase = `http://127.0.0.1:${mockServer.port}`
+  const versionsPath = cfgPath.replace(/\.json$/, "") + "-versions.json"
+  const setRegistry = (reg) => {
+    const prevMtime = fs.statSync(cfgPath).mtimeMs
+    const c = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
+    c.registry = reg
+    fs.writeFileSync(cfgPath, JSON.stringify(c))
+    const nextTime = new Date(Math.max(Date.now(), prevMtime) + 5000)
+    fs.utimesSync(cfgPath, nextTime, nextTime)
+  }
+
+  try {
+    fs.rmSync(versionsPath, { force: true })
+    setRegistry(mockBase)
+    const r1 = await fetch(base + "/fetch-versions", { method: "POST" })
+    const j1 = await r1.json()
+    eq("fetch-versions ok with tarball extraction", [r1.status, j1.ok, j1.fetched.pi, j1.fetched.piClaude, j1.fetched.opencode], [200, true, "1.8.0", "2.9.99", "2.5.0"])
+    const v1 = (await (await fetch(base + "/versions")).json()).values
+    eq("versions reflect fetched pi, piClaude, opencode", [
+      [v1.pi.inUse, v1.pi.source],
+      [v1.piClaude.inUse, v1.piClaude.source],
+      [v1.opencode.inUse, v1.opencode.source],
+    ], [
+      ["1.8.0", "fetched"],
+      ["2.9.99", "fetched"],
+      ["2.5.0", "fetched"],
+    ])
+
+    failTarball = true
+    fs.rmSync(versionsPath, { force: true })
+    const r2 = await fetch(base + "/fetch-versions", { method: "POST" })
+    const j2 = await r2.json()
+    eq("fetch-versions falls back when tarball fails", [r2.status, j2.ok, j2.fetched.pi, "piClaude" in j2.fetched], [200, true, "1.9.0", false])
+    const v2 = (await (await fetch(base + "/versions")).json()).values
+    eq("versions keep fetched pi and fallback builtin piClaude", [
+      [v2.pi.inUse, v2.pi.source],
+      [v2.piClaude.inUse, v2.piClaude.source],
+    ], [
+      ["1.9.0", "fetched"],
+      ["2.1.322", "builtin"],
+    ])
+  } finally {
+    mockServer.stop(true)
+    setRegistry(null)
+    fs.rmSync(versionsPath, { force: true })
   }
 }
 
