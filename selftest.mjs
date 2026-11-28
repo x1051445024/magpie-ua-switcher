@@ -4,7 +4,6 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
-import { gzipSync } from "node:zlib"
 
 const taskTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ua-switcher-selftest-"))
 const cfgPath = path.join(taskTestRoot, "ua-switcher.json")
@@ -78,22 +77,12 @@ eq("hook has one originator regardless of case", Object.keys(mixedHookHeaders.he
 eq("hook preserves unrelated header", mixedHookHeaders.headers["X-Keep"], "mine")
 eq("prototype-named provider uses the global profile", String((await apply("constructor", "@ai-sdk/openai"))["User-Agent"]).startsWith("codex_cli_rs/"), true)
 
-// claude-code
-await fetch(base + "/set/claude-code", { method: "POST" })
-h = await apply("any", "@ai-sdk/anthropic")
-eq("claude-code ua", h["User-Agent"], "claude-cli/2.1.310 (external, cli)")
-eq("claude-code x-app", h["X-App"], "cli")
-eq("claude-code beta prefix", String(h["anthropic-beta"]).startsWith("claude-code-20250219"), true)
-eq("claude-code dangerous-direct-browser-access", h["anthropic-dangerous-direct-browser-access"], "true")
-eq("claude-code stainless", h["X-Stainless-Lang"], "js")
-h = await apply("any", "@ai-sdk/openai")
-eq("claude-code openai keeps neutral X-App", h["X-App"], "cli")
-eq("claude-code openai no anthropic headers", "anthropic-beta" in h, false)
-eq("claude-code openai no dangerous-direct-browser-access", "anthropic-dangerous-direct-browser-access" in h, false)
-
-// pi dual form
+// pi (general / OpenAI form)
 await fetch(base + "/set/pi", { method: "POST" })
-eq("pi anthropic ua", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
+h = await apply("any", "@ai-sdk/anthropic")
+eq("pi anthropic ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
+eq("pi anthropic originator", h["originator"], "pi")
+eq("pi anthropic has no OpenAI-Beta", "OpenAI-Beta" in h, false)
 h = await apply("any", "@ai-sdk/openai")
 eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("pi openai originator", h["originator"], "pi")
@@ -133,9 +122,8 @@ let vs = await (await fetch(base + "/versions")).json()
 eq("versions endpoint inUse", vs.values.codex.inUse, "9.9.9")
 eq("versions endpoint source", vs.values.codex.source, "pinned")
 eq("versions endpoint npm mapping", vs.values.codex.npm, "@openai/codex")
-eq("versions endpoint pi", [vs.values.pi.inUse, vs.values.pi.npm], ["1.7.0", "@earendil-works/pi-ai"])
-eq("versions endpoint piClaude", [vs.values.piClaude.inUse, vs.values.piClaude.npm], ["2.1.322", "@earendil-works/pi-ai#anthropic-messages.js"])
-eq("versions endpoint opencode", [vs.values.opencode.inUse, vs.values.opencode.npm], ["2.4.2", "@opencode/cli"])
+eq("versions endpoint pi", [vs.values.pi.inUse, vs.values.pi.npm], ["1.7.0", null])
+eq("versions endpoint opencode", [vs.values.opencode.inUse, vs.values.opencode.npm], ["2.4.2", null])
 eq("versions endpoint drops bun", "bun" in vs.values, false)
 eq("versions endpoint zcode has no npm", vs.values.zcode.npm, null)
 // Keep the current ownership ledger when changing a user setting.
@@ -149,11 +137,13 @@ eq("fallback source is builtin", vs.values.codex.source, "builtin")
 
 // rejects unknown profiles; page renders
 eq("unknown profile rejected", (await fetch(base + "/set/nope", { method: "POST" })).status, 400)
+eq("claude-code profile removed", (await fetch(base + "/set/claude-code", { method: "POST" })).status, 400)
 const pageResp = await fetch(base + "/")
 eq("page renders", (await pageResp.text()).includes("magpie UA"), true)
 eq("csp includes img-src data:", (pageResp.headers.get("content-security-policy") || "").includes("img-src 'self' data:"), true)
 const stInit = await (await fetch(base + "/state")).json()
-eq("state has resolvedProfiles", typeof stInit.resolvedProfiles?.["claude-code"]?.ua, "string")
+eq("state has resolvedProfiles", typeof stInit.resolvedProfiles?.codex?.ua, "string")
+eq("state excludes claude-code", "claude-code" in (stInit.resolvedProfiles ?? {}), false)
 eq("state has events array", Array.isArray(stInit.events), true)
 eq("logs flow through client.app.log", logs.length > 0, true)
 
@@ -435,12 +425,9 @@ rc = await postCfg({ versions: { pi: "2.2.0" } })
 eq("config saves pi pin", rc.j.ok, true)
 await fetch(base + "/set/pi", { method: "POST" })
 eq("pinned pi version wins on openai", String((await apply("any", "@ai-sdk/openai"))["User-Agent"]).startsWith("pi/2.2.0 ("), true)
-eq("pi anthropic keeps piClaude while only pi is pinned", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
-rc = await postCfg({ versions: { piClaude: "2.2.0" } })
-eq("config saves piClaude pin", rc.j.ok, true)
-eq("pinned piClaude version wins on anthropic", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.2.0")
-rc = await postCfg({ versions: { pi: "", piClaude: "" } })
-eq("config clears pi and piClaude pins", rc.j.ok, true)
+eq("pinned pi version wins on anthropic", String((await apply("any", "@ai-sdk/anthropic"))["User-Agent"]).startsWith("pi/2.2.0 ("), true)
+rc = await postCfg({ versions: { pi: "" } })
+eq("config clears pi pin", rc.j.ok, true)
 
 // opencode profile: OpenCode v2 CLI UA + opencode identity/session headers
 await fetch(base + "/set/opencode", { method: "POST" })
@@ -497,431 +484,15 @@ const vsA = (await (await fetch(base + "/versions")).json()).values.antigravity
 // shape and provenance are asserted, not a number this machine may update
 eq("versions lists antigravity", /^\d+\.\d+\.\d+$/.test(vsA.inUse) && ["detected", "builtin", "fetched", "pinned"].includes(vsA.source), true)
 
-// --- metadata.user_id (1.8.0): magpie's provider extraBody, no gateway hook ---
-// The gateway hook (magpie.hooks) is gone on purpose: declaring one makes
-// magpie copy every agent request body into the Bun host and deep-clone it
-// there, even on requests the hook leaves alone. These tests guard both halves
-// — that no hook is declared, and that the user_id still reaches upstream.
+// --- no gateway hook / no middleware / no Claude files ---
 const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 eq("no gateway hook is declared", pkg.magpie?.hooks ?? null, null)
+eq("no middleware is declared", pkg.magpie?.middleware ?? null, null)
 eq("hooks.mjs is not shipped", (pkg.files ?? []).includes("hooks.mjs"), false)
 eq("hooks.mjs is gone from disk", fs.existsSync(new URL("./hooks.mjs", import.meta.url)), false)
-eq("middleware is still declared", pkg.magpie?.middleware, "./schema.middleware.mjs")
-
-const uidPath = cfgPath.replace(/\.json$/, "") + "-userid.json"
-const provDoc = () => JSON.parse(fs.readFileSync(provPath, "utf8")).providers
-const providerOf = (id) => provDoc().find((p) => p.id === id) ?? null
-const metaOf = (id) => providerOf(id)?.extraBody?.metadata ?? null
-const uidOf = (id) => metaOf(id)?.user_id ?? ""
-const setProfile = async (name) => (await fetch(`${base}/set/${name}`, { method: "POST" })).json()
-const cfgDoc = () => JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-const writeProviders = (mutate) => {
-  const doc = JSON.parse(fs.readFileSync(provPath, "utf8"))
-  mutate(doc.providers)
-  fs.writeFileSync(provPath, JSON.stringify(doc))
-}
-
-// Keep the existing legacy-format ownership cases on a pre-2.1.78 client.
-const versionsBeforeMetadata = cfgDoc().versions
-await postCfg({ excludeProviders: ["zcode"], providerOverrides: {}, injectMetadata: true, versions: { "claude-code": "2.1.77", piClaude: "2.1.75" } })
-await setProfile("claude-code")
-const USER_ID = /^user_[0-9a-f]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$/
-eq("extraBody carries a Claude Code user_id", USER_ID.test(uidOf("p-anthropic")), true)
-eq("the responses wire gets no metadata", metaOf("p-responses"), null)
-eq("an excluded provider gets no metadata", metaOf("zcode"), null)
-eq("the claude-code UA still goes with it", String(providerOf("p-anthropic")?.headers?.["User-Agent"]).startsWith("claude-cli/"), true)
-eq("state names the provider it wrote", (await (await fetch(`${base}/state`)).json()).metadata.providers, ["p-anthropic"])
-eq("state hides the id itself", JSON.stringify((await (await fetch(`${base}/state`)).json()).metadata).includes(uidOf("p-anthropic")), false)
-
-await setProfile("pi") // pi's anthropic form is the same identity
-const uidPi = uidOf("p-anthropic")
-eq("one user id across Claude Code profiles", uidPi, uidOf("p-anthropic"))
-await setProfile("claude-code")
-eq("and across a re-apply", uidOf("p-anthropic"), uidPi)
-eq("user id persisted", fs.existsSync(uidPath), true)
-const uidRaw = JSON.parse(fs.readFileSync(uidPath, "utf8"))
-eq("persisted user_id has base_id", typeof uidRaw.base_id, "string")
-eq("base_id matches expected format", /^user_[0-9a-f]{64}_account_[0-9a-f-]{36}$/i.test(uidRaw.base_id), true)
-eq("user_id format has session", USER_ID.test(uidRaw.user_id), true)
-
-// a provider that answers the Messages wire beside a responses one needs the
-// id too: its Claude models go to the anthropic endpoint untranslated
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-responses").anthropic = "https://relay.example"
-})
-await setProfile("claude-code")
-eq("a mixed provider gets the id too", USER_ID.test(uidOf("p-responses")), true)
-await setProfile("off")
-eq("off takes the mixed provider's back as well", providerOf("p-responses")?.extraBody ?? null, null)
-writeProviders((ps) => {
-  delete ps.find((p) => p.id === "p-responses").anthropic
-})
-await setProfile("claude-code")
-eq("no metadata without a Messages endpoint", metaOf("p-responses"), null)
-
-// 显式 baseAPI 优先于探测/手填的 responses URL：否则一个声明自己是
-// anthropic 的中转站会被判成 openai，丢掉 anthropic 专属头
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-anthropic")
-  p.baseAPI = "anthropic"
-  p.responses = "https://relay.example/v1"
-})
-await setProfile("claude-code")
-eq("an anthropic base wins over a responses URL", providerOf("p-anthropic")?.headers?.["anthropic-version"], "2023-06-01")
-eq("and it still counts as a Messages provider", USER_ID.test(uidOf("p-anthropic")), true)
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-anthropic")
-  delete p.baseAPI
-  delete p.responses
-})
-await setProfile("claude-code")
-
-// 值签名认领：账本说是插件写的，但用户已在 GUI 里改成别的形状 → 不删
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: "custom_corp", team: "sec" } }
-})
-const cfgWithClaim = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-cfgWithClaim.appliedMeta = { "p-anthropic": ["metadata"] }
-fs.writeFileSync(cfgPath, JSON.stringify(cfgWithClaim))
-await setProfile("off")
-eq("hand-edited metadata survives a switch to off", providerOf("p-anthropic")?.extraBody?.metadata, { user_id: "custom_corp", team: "sec" })
-eq("and the plugin drops the claim", cfgDoc().appliedMeta?.["p-anthropic"] ?? null, null)
-
-// 反过来：账本丢了、值仍是插件的形状 → 不留孤儿字段
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: uidPi } }
-})
-const cfgNoLedger = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-delete cfgNoLedger.appliedMeta
-fs.writeFileSync(cfgPath, JSON.stringify(cfgNoLedger))
-await setProfile("off")
-eq("an id the ledger lost is still cleaned up", providerOf("p-anthropic")?.extraBody ?? null, null)
-
-// 纯 Gemini 的 provider 不写：generateContent 的解析器拒绝不认识的顶层字段
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  p.baseAPI = "gemini"
-  p.gemini = "https://generativelanguage.googleapis.com/v1beta"
-})
-await setProfile("claude-code")
-eq("a gemini base gets no metadata", metaOf("p-responses"), null)
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  delete p.baseAPI
-  delete p.gemini
-})
-await setProfile("claude-code")
-
-// wireOf 只修「显式 baseAPI 被 responses URL 抢先」这一处，
-// 其余分支必须与 v1.7.0 逐字节等价——它决定的是所有档案的 headers 分组。
-await setProfile("codex")
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  p.baseAPI = "chat"
-  p.responses = "https://x/v1"
-})
-await setProfile("codex")
-eq("baseAPI chat with a responses URL still gets the openai group", String(providerOf("p-responses")?.headers?.["OpenAI-Beta"]).includes("responses"), true)
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  delete p.baseAPI
-})
-await setProfile("codex")
-eq("an omitted baseAPI with a responses URL is unchanged too", String(providerOf("p-responses")?.headers?.["OpenAI-Beta"]).includes("responses"), true)
-
-// 只有 anthropic 端点、baseAPI 缺省：headers 仍按 v1.7.0 走 other 组，
-// 但 metadata 该写还是写——两个判据故意不同宽
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  delete p.responses
-  p.anthropic = "https://x/anthropic"
-})
-await setProfile("claude-code")
-eq("a lone anthropic endpoint does not move the headers", providerOf("p-responses")?.headers?.["anthropic-version"] ?? null, null)
-eq("but it is a Messages provider for the user_id", USER_ID.test(uidOf("p-responses")), true)
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  p.responses = "   "
-})
-await setProfile("claude-code")
-eq("whitespace responses does not classify provider as openai", (await (await fetch(`${base}/state`)).json()).providers.find((p) => p.id === "p-responses")?.wire, "other")
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-anthropic")
-  p.responses = ""
-})
-await setProfile("claude-code")
-eq("empty responses preserves anthropic wire from baseURL", (await (await fetch(`${base}/state`)).json()).providers.find((p) => p.id === "p-anthropic")?.wire, "anthropic")
-eq("empty responses keeps anthropic-version header", providerOf("p-anthropic")?.headers?.["anthropic-version"], "2023-06-01")
-eq("empty responses keeps anthropic-beta header", String(providerOf("p-anthropic")?.headers?.["anthropic-beta"] ?? "").startsWith("claude-code-20250219"), true)
-writeProviders((ps) => {
-  delete ps.find((x) => x.id === "p-anthropic").responses
-})
-writeProviders((ps) => {
-  const p = ps.find((x) => x.id === "p-responses")
-  p.responses = "http://x/v1"
-  p.baseAPI = "responses"
-  delete p.anthropic
-})
-await setProfile("off")
-
-// 值签名认领：形状对但 base 不是本机的那个 user_id，不是插件写的
-const foreignId = `user_${"0".repeat(64)}_account_00000000-0000-4000-8000-000000000000_session_00000000-0000-4000-8000-000000000000`
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: foreignId } }
-})
-const cfgForeign = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-cfgForeign.appliedMeta = { "p-anthropic": ["metadata"] }
-fs.writeFileSync(cfgPath, JSON.stringify(cfgForeign))
-await setProfile("claude-code")
-eq("a real id the user copied in is not overwritten", uidOf("p-anthropic"), foreignId)
-await setProfile("off")
-eq("and not deleted either", uidOf("p-anthropic"), foreignId)
-eq("the ledger claim alone is not enough", cfgDoc().appliedMeta?.["p-anthropic"] ?? null, null)
-
-// 本机 base 认得出来，账本丢了也照样回收（上面那条已覆盖，这里补正面一例）
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: uidPi } }
-})
-const cfgNoLedger2 = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-delete cfgNoLedger2.appliedMeta
-fs.writeFileSync(cfgPath, JSON.stringify(cfgNoLedger2))
-await setProfile("off")
-eq("our own base id is recognized without the ledger", providerOf("p-anthropic")?.extraBody ?? null, null)
-
-// 版本下限提示：读不到 last-version 时保持沉默，绝不瞎猜
-const stMeta = (await (await fetch(`${base}/state`)).json()).metadata
-eq("state names the extraBody floor", stMeta.minMagpieVersion, "0.1.1191")
-eq("and reports the detected version only when it read one", stMeta.magpieVersion === null || /^0\.1\.\d+$/.test(stMeta.magpieVersion), true)
-
-// switching to another profile takes the field back
-await setProfile("off")
-eq("off removes the extraBody we wrote", providerOf("p-anthropic")?.extraBody ?? null, null)
-eq("and the ledger with it", cfgDoc().appliedMeta?.["p-anthropic"] ?? null, null)
-await setProfile("codex")
-eq("a codex profile writes no metadata", metaOf("p-anthropic"), null)
-await setProfile("claude-code")
-eq("and switching back rewrites it", USER_ID.test(uidOf("p-anthropic")), true)
-
-// a field the user set themselves is never touched, and never claimed
-await setProfile("off")
-writeProviders((ps) => {
-  ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: "user_own" }, prompt_cache_key: "mine" }
-})
-await setProfile("claude-code")
-eq("the user's own metadata survives", metaOf("p-anthropic"), { user_id: "user_own" })
-eq("and is not claimed by the ledger", cfgDoc().appliedMeta?.["p-anthropic"] ?? null, null)
-eq("the page says so", (await (await fetch(`${base}/state`)).json()).events.some((e) => String(e.text).includes("is not what this plugin writes")), true)
-writeProviders((ps) => {
-  const eb = ps.find((p) => p.id === "p-anthropic").extraBody
-  delete eb.metadata
-})
-await setProfile("claude-code")
-eq("with the user's field free, ours is written", USER_ID.test(uidOf("p-anthropic")), true)
-eq("and the user's other field stays", providerOf("p-anthropic")?.extraBody?.prompt_cache_key, "mine")
-await setProfile("off")
-eq("off leaves the user's field alone", providerOf("p-anthropic")?.extraBody, { prompt_cache_key: "mine" })
-writeProviders((ps) => {
-  delete ps.find((p) => p.id === "p-anthropic").extraBody
-})
-
-// per-provider overrides and the injectMetadata switch
-await postCfg({ providerOverrides: { "p-anthropic": "codex" } })
-await setProfile("claude-code")
-eq("an override away from Claude Code drops the id", metaOf("p-anthropic"), null)
-await postCfg({ providerOverrides: {} })
-await setProfile("claude-code")
-eq("clearing the override brings it back", USER_ID.test(uidOf("p-anthropic")), true)
-await postCfg({ injectMetadata: false })
-eq("injectMetadata=false takes it back off", providerOf("p-anthropic")?.extraBody ?? null, null)
-await postCfg({ injectMetadata: true })
-eq("and turns it on again", USER_ID.test(uidOf("p-anthropic")), true)
-await setProfile("off")
-
-// userid.mjs: the same id from a second reader of the file
-const ids = await import("./userid.mjs")
-eq("userid.mjs exports the identity", USER_ID.test(ids.userId()), true)
-eq("userid.mjs reuses the persisted base", ids.userId().replace(/_session_[0-9a-f-]{36}$/i, ""), uidPi.replace(/_session_[0-9a-f-]{36}$/i, ""))
-eq("Claude Code profiles", [...ids.CLAUDE_CODE_PROFILES].sort(), ["claude-code", "pi"])
-
-// Claude Code >= 2.1.78 uses JSON encoded inside the user_id string.
-const jsonIdOf = (id) => {
-  try { return JSON.parse(uidOf(id)) } catch { return null }
-}
-await setProfile("claude-code")
-const legacyIdentity = uidOf("p-anthropic")
-await postCfg({ versions: { "claude-code": "2.1.78" } })
-const modernIdentity = jsonIdOf("p-anthropic")
-eq("2.1.78 user_id stays a string", typeof metaOf("p-anthropic")?.user_id, "string")
-eq("2.1.78 uses the modern identity fields", Object.keys(modernIdentity ?? {}).sort(), ["account_uuid", "device_id", "session_id"])
-eq("format upgrade preserves device, account and session", modernIdentity ? `user_${modernIdentity.device_id}_account_${modernIdentity.account_uuid}_session_${modernIdentity.session_id}` : null, legacyIdentity)
-await setProfile("claude-code")
-eq("modern identity stays stable across re-apply", jsonIdOf("p-anthropic"), modernIdentity)
-await postCfg({ versions: { "claude-code": "2.1.77" } })
-eq("version downgrade restores the legacy encoding", uidOf("p-anthropic"), legacyIdentity)
-await postCfg({ versions: { "claude-code": "3.0.0" } })
-eq("a later major version keeps modern encoding", jsonIdOf("p-anthropic")?.session_id ?? null, modernIdentity?.session_id ?? "missing")
-await postCfg({ versions: { "claude-code": "" } })
-eq("the default Claude Code version uses modern encoding", jsonIdOf("p-anthropic")?.device_id ?? null, modernIdentity?.device_id ?? "missing")
-await setProfile("pi")
-eq("pi's default Anthropic version uses modern encoding", jsonIdOf("p-anthropic"), modernIdentity)
-await postCfg({ versions: { piClaude: "2.1.75" } })
-eq("a legacy piClaude pin selects legacy encoding", uidOf("p-anthropic"), legacyIdentity)
-await setProfile("claude-code")
-await postCfg({ providerOverrides: { "p-anthropic": "pi" } })
-eq("provider override selects its own legacy encoding", uidOf("p-anthropic"), legacyIdentity)
-await postCfg({ providerOverrides: {}, versions: { piClaude: "" } })
-eq("clearing the override restores modern encoding", jsonIdOf("p-anthropic"), modernIdentity)
-
-// The effective, case-insensitive UA wins over the global version pin.
-await postCfg({ profiles: { "claude-code": { ua: "claude-cli/2.1.78", headers: { any: { "user-agent": "claude-cli/2.1.77" } } } } })
-await setProfile("claude-code")
-eq("a custom UA alias selects its actual legacy format", uidOf("p-anthropic"), legacyIdentity)
-await postCfg({ profiles: { "claude-code": { ua: "claude-cli/2.1.78" } } })
-eq("a custom modern UA selects JSON format", jsonIdOf("p-anthropic"), modernIdentity)
-await postCfg({ profiles: {} })
-await setProfile("off")
-eq("off removes modern plugin metadata", metaOf("p-anthropic"), null)
-
-const ownModern = modernIdentity ?? { device_id: "0".repeat(64), account_uuid: "0".repeat(36), session_id: "0".repeat(36) }
-const manualModern = { user_id: JSON.stringify({ ...ownModern, tenant: "manual" }) }
-writeProviders((ps) => { ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: manualModern } })
-await setProfile("claude-code")
-eq("manual JSON identity extensions are not overwritten", metaOf("p-anthropic"), manualModern)
-await setProfile("off")
-eq("manual JSON identity extensions survive off", metaOf("p-anthropic"), manualModern)
-const foreignModern = { user_id: JSON.stringify({ ...ownModern, device_id: "f".repeat(64) }) }
-writeProviders((ps) => { ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: foreignModern } })
-await setProfile("claude-code")
-await setProfile("off")
-eq("a foreign modern identity stays user-owned", metaOf("p-anthropic"), foreignModern)
-writeProviders((ps) => { ps.find((p) => p.id === "p-anthropic").extraBody = { metadata: { user_id: JSON.stringify(ownModern) } } })
-const modernWithoutLedger = cfgDoc()
-delete modernWithoutLedger.appliedMeta
-fs.writeFileSync(cfgPath, JSON.stringify(modernWithoutLedger))
-await setProfile("off")
-eq("modern owned metadata is removed even without its ledger", metaOf("p-anthropic"), null)
-await postCfg({ versions: versionsBeforeMetadata })
-
-const persistedIdentityBeforeMigration = fs.readFileSync(uidPath, "utf8")
-try {
-  fs.writeFileSync(uidPath, JSON.stringify({ user_id: JSON.stringify(ownModern) }))
-  ids.resetUserIdMemo()
-  eq("modern persisted identity exposes the same base", ids.peekBaseId(), `user_${ownModern.device_id}_account_${ownModern.account_uuid}`)
-  eq("modern-only identity file keeps the base on reload", ids.userId().replace(/_session_[0-9a-f-]{36}$/i, ""), `user_${ownModern.device_id}_account_${ownModern.account_uuid}`)
-} finally {
-  fs.writeFileSync(uidPath, persistedIdentityBeforeMigration)
-  ids.resetUserIdMemo()
-}
-eq("unknown UA does not invent a modern client version", ids.formatUserId(legacyIdentity, "custom/3.0.0"), legacyIdentity)
-eq("an incomplete Claude version keeps legacy encoding", ids.formatUserId(legacyIdentity, "claude-cli/2.1"), legacyIdentity)
-
-// --- gateway middleware (schema.middleware.mjs): top-level union cleanup ---
-const { onRequest: schemaHook } = await import("./schema.middleware.mjs")
-const mw = (b, protocol = "anthropic", options = {}) => schemaHook(b, { protocol, options }) ?? null
-
-// the shape suian-zcode-app-mcp's send_message sends (zod .refine() output)
-const suianTool = {
-  name: "send_message",
-  input_schema: {
-    type: "object",
-    properties: { message: { type: "string" }, message_file: { type: "string" } },
-    required: ["message", "ghost_name"],
-    $schema: "http://json-schema.org/draft-07/schema#",
-    additionalProperties: false,
-    oneOf: [{ required: ["message"] }, { required: ["message_file"] }],
-  },
-}
-let mr = mw({ model: "m", tools: [suianTool] })
-eq("mw strips top-level oneOf", "oneOf" in mr.tools[0].input_schema, false)
-eq("mw keeps properties", Object.keys(mr.tools[0].input_schema.properties), ["message", "message_file"])
-eq("mw drops dangling required", mr.tools[0].input_schema.required, ["message"])
-eq("mw keeps unrelated keys", mr.tools[0].input_schema.$schema, "http://json-schema.org/draft-07/schema#")
-
-// a schema that is nothing but a union: rebuild object + merged properties
-const bareUnion = { name: "probe", input_schema: { oneOf: [{ type: "object", properties: { a: { type: "string" } } }, { type: "object", properties: { b: { type: "string" } } }] } }
-mr = mw({ model: "m", tools: [bareUnion] })
-eq("mw merges union properties", Object.keys(mr.tools[0].input_schema.properties), ["a", "b"])
-eq("mw adds object type", mr.tools[0].input_schema.type, "object")
-
-// empty schema gets the minimum Anthropic requires
-mr = mw({ model: "m", tools: [{ name: "z", input_schema: {} }] })
-eq("mw fills a bare schema", [mr.tools[0].input_schema.type, mr.tools[0].input_schema.properties], ["object", {}])
-
-// untouched when already clean, or out of scope
-const clean = { model: "m", tools: [{ name: "x", input_schema: { type: "object", properties: { a: { type: "string" } } } }] }
-eq("mw leaves clean schemas alone", mw(clean), null)
-eq("mw skips responses wire", mw({ model: "m", tools: [suianTool] }, "responses"), null)
-eq("mw skips chat wire", mw({ model: "m", tools: [suianTool] }, "chat"), null)
-eq("mw skips requests without tools", mw({ model: "m" }), null)
-eq("mw honors disable option", mw({ model: "m", tools: [suianTool] }, "anthropic", { disable: true }), null)
-
-// diagnose (1.8.0): the shapes Anthropic rejects are logged, not written to a
-// file — moejs has no file system, and the gateway hook that had one is gone.
-// A fresh tool each time: fixTool below edits the schema it is handed.
-const oddTool = () => ({ name: "probe_a", input_schema: { type: "object", anyOf: [{ required: ["a"] }, { required: ["b"] }] } })
-const warns = []
-const realWarn = console.warn
-console.warn = (...a) => warns.push(a.join(" "))
-try {
-  mw({ model: "m", tools: [oddTool()] }, "anthropic", { diagnose: true })
-  mw({ model: "m", tools: [oddTool()] }, "anthropic", { diagnose: true })
-  mw({ model: "m", tools: [{ name: "clean", input_schema: { type: "object" } }] }, "anthropic", { diagnose: true })
-  mw({ model: "m", tools: [{ name: "probe_b", input_schema: { properties: {} } }] }, "anthropic")
-} finally {
-  console.warn = realWarn
-}
-eq("diagnose names the odd tool", warns.length === 1 && warns[0].includes("probe_a(anyOf"), true)
-eq("the same shape is not logged twice", warns.length, 1)
-eq("diagnose needs the option", warns.length, 1)
-
-// 1.7.0 的 diagnose 写法不再被静默吞掉：配置文件里留着这个键时，页面日志给一次指引
-{
-  const c = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
-  c.diagnose = true
-  fs.writeFileSync(cfgPath, JSON.stringify(c))
-  const ev = (await (await fetch(`${base}/state`)).json()).events
-  eq("the old diagnose key gets a pointer, not silence", ev.some((e) => String(e.text).includes("magpie plugin options ua-switcher")), true)
-  const countPointer = async () =>
-    (await (await fetch(`${base}/state`)).json()).events.filter((e) => String(e.text).includes("no longer reads")).length
-  eq("and it speaks once, not on every poll", await countPointer(), 1)
-  delete c.diagnose
-  fs.writeFileSync(cfgPath, JSON.stringify(c))
-  await fetch(`${base}/state`)
-  eq("and never repeats after the key is gone", await countPointer(), 1)
-}
-
-// nested unions are legal for Anthropic and must survive
-const nested = { name: "n", input_schema: { type: "object", properties: { p: { oneOf: [{ type: "string" }, { type: "number" }] } } } }
-const nestedBody = { model: "m", tools: [nested] }
-eq("mw keeps nested unions", mw(nestedBody), null)
-eq("mw nested union intact", JSON.stringify(nested.input_schema.properties.p.oneOf.length), "2")
-
-// composite top-level properties + oneOf branches
-const compositeUnion = {
-  name: "comp",
-  input_schema: {
-    type: "object",
-    properties: { base: { type: "string" } },
-    oneOf: [{ properties: { a: { type: "string" } } }, { properties: { b: { type: "number" } } }],
-  },
-}
-mr = mw({ model: "m", tools: [compositeUnion] })
-eq("mw preserves base and branch properties", Object.keys(mr.tools[0].input_schema.properties).sort(), ["a", "b", "base"])
-
-// branch property conflict merges into anyOf
-const conflictUnion = {
-  name: "conf",
-  input_schema: {
-    type: "object",
-    oneOf: [
-      { properties: { mode: { type: "string", enum: ["fast"] } } },
-      { properties: { mode: { type: "string", enum: ["slow"] } } },
-    ],
-  },
-}
-mr = mw({ model: "m", tools: [conflictUnion] })
-eq("mw merges conflicting branch property as anyOf", Array.isArray(mr.tools[0].input_schema.properties.mode.anyOf), true)
-eq("mw conflicting anyOf branch count", mr.tools[0].input_schema.properties.mode.anyOf.length, 2)
+eq("claude-billing.mjs is gone from disk", fs.existsSync(new URL("./claude-billing.mjs", import.meta.url)), false)
+eq("userid.mjs is gone from disk", fs.existsSync(new URL("./userid.mjs", import.meta.url)), false)
+eq("schema.middleware.mjs is gone from disk", fs.existsSync(new URL("./schema.middleware.mjs", import.meta.url)), false)
 
 // --- ui.html: a routing choice is committed the moment it is made ---
 // 1.8.1 and earlier read these dropdowns only inside 「保存路由设置」. The page polls
@@ -952,7 +523,7 @@ eq("mw conflicting anyOf branch count", mr.tools[0].input_schema.properties.mode
   }
   eq("ui: 跟随全局 clears both fields", dr("p1", "__global__", ["p1"], { p1: "codex" }), { excludeProviders: [], providerOverrides: [] })
   eq("ui: 排除 replaces a stale lock", dr("p1", "__exclude__", [], { p1: "codex" }), { excludeProviders: ["p1"], providerOverrides: [] })
-  eq("ui: a lock replaces a stale exclusion", dr("p1", "claude-code", ["p1"], {}), { excludeProviders: [], providerOverrides: ["p1=claude-code"] })
+  eq("ui: a lock replaces a stale exclusion", dr("p1", "codex", ["p1"], {}), { excludeProviders: [], providerOverrides: ["p1=codex"] })
   eq("ui: rows outside the filter survive the commit", dr("p2", "codex", ["p1"], { p3: "pi" }), { excludeProviders: ["p1"], providerOverrides: ["p2=codex", "p3=pi"] })
   eq("ui: an unset config does not throw", dr("p1", "__global__", undefined, undefined), { excludeProviders: [], providerOverrides: [] })
   eq("ui: the posted body carries exactly the two fields", Object.keys(deriveRouting("p1", "codex", [], {})).sort(), ["excludeProviders", "providerOverrides"])
@@ -1032,10 +603,9 @@ eq("mw conflicting anyOf branch count", mr.tools[0].input_schema.properties.mode
   eq("ui: strict still throws on a protected header", (() => { try { readCpCard(forbidden, true); return "no throw"; } catch (e) { return /受保护/.test(e.message) ? "throws" : e.message; } })(), "throws")
   eq("ui: a snapshot keeps the row and stays quiet", (() => { const r = readCpCard(forbidden, false); return [r.rows.length, JSON.stringify(r.obj.headers ?? null)].join(",") })(), "1,null")
   eq("ui: includes off-notice banner", ui.includes('id="off-notice"'), true)
-  eq("ui: off-notice mentions middleware", ui.includes("schema.middleware.mjs"), true)
   eq("ui: off-notice mentions Magpie plugin management", ui.includes("Magpie 插件管理"), true)
   eq("ui: toggles off-notice when profile is off", /offNotice\.style\.display\s*=\s*S\.profile\s*===\s*"off"\s*\?\s*"block"\s*:\s*"none"/.test(ui), true)
-  eq("ui: off profile desc warns about pass-through", ui.includes("停止改写请求头与身份元数据"), true)
+  eq("ui: off profile desc warns about pass-through", ui.includes("停止改写请求头"), true)
 }
 
 // --- paths.mjs: magpie's folder as appdir.Config() decides it ---
@@ -1058,7 +628,7 @@ eq("dir: input.directory beats XDG", paths.magpieDir({ XDG_CONFIG_HOME: path.joi
 paths.resetMagpieDir()
 eq("paths: UA_SWITCHER_CONFIG still overrides", paths.configPath(), cfgPath)
 eq("paths: UA_SWITCHER_PROVIDERS still overrides", paths.providersPath(), provPath)
-eq("paths: files beside the config", paths.besideConfig("-userid.json"), uidPath)
+eq("paths: files beside the config", paths.besideConfig("-versions.json"), cfgPath.replace(/\.json$/, "") + "-versions.json")
 
 // 1.6.0 and before wrote to ~/.config/magpie whatever magpie used
 const oldDir = path.join(fakeHome, ".config", "magpie")
@@ -1094,6 +664,11 @@ fs.rmSync(ptmp, { recursive: true, force: true })
     await fetch(base + "/state")
     await fetch(base + "/state")
     eq("providers.json is not re-read while unchanged", reads, 0)
+    const writeProviders = (mutate) => {
+      const doc = JSON.parse(fs.readFileSync(provPath, "utf8"))
+      mutate(doc.providers)
+      fs.writeFileSync(provPath, JSON.stringify(doc))
+    }
     writeProviders((ps) => ps.push({ id: "p-added", key: "sk-x", baseURL: "https://d.example/anthropic" }))
     bumpMtime()
     reads = 0
@@ -1108,62 +683,8 @@ fs.rmSync(ptmp, { recursive: true, force: true })
   }
 }
 
-// --- extractPiClaudeVersionFromTarball & POST /fetch-versions (offline mock registry) ---
+// --- POST /fetch-versions (offline mock registry, codex only) ---
 {
-  const { extractPiClaudeVersionFromTarball } = await import("./index.mjs")
-  const makeTarGz = (files) => {
-    const chunks = []
-    for (const f of files) {
-      const data = Buffer.from(f.content, "utf8")
-      const hdr = Buffer.alloc(512, 0)
-      hdr.write(f.name, 0, Math.min(Buffer.byteLength(f.name), 100), "utf8")
-      hdr.write("0000644\0", 100, "ascii")
-      hdr.write("0000000\0", 108, "ascii")
-      hdr.write("0000000\0", 116, "ascii")
-      hdr.write(data.length.toString(8).padStart(11, "0") + "\0", 124, "ascii")
-      hdr.write("00000000000\0", 136, "ascii")
-      hdr.write("        ", 148, "ascii")
-      hdr.write("0", 156, "ascii")
-      hdr.write("ustar\0", 257, "ascii")
-      hdr.write("00", 263, "ascii")
-      let sum = 0
-      for (let i = 0; i < 512; i++) sum += hdr[i]
-      hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii")
-      chunks.push(hdr, data)
-      const rem = data.length % 512
-      if (rem) chunks.push(Buffer.alloc(512 - rem, 0))
-    }
-    chunks.push(Buffer.alloc(1024, 0))
-    return gzipSync(Buffer.concat(chunks))
-  }
-
-  eq(
-    "tarball extractor parses double-quoted claudeCodeVersion",
-    extractPiClaudeVersionFromTarball(
-      makeTarGz([
-        { name: "package/package.json", content: '{"name":"@earendil-works/pi-ai"}' },
-        { name: "package/dist/api/anthropic-messages.js", content: 'const claudeCodeVersion = "2.1.322";\n' },
-      ]),
-    ),
-    "2.1.322",
-  )
-  eq(
-    "tarball extractor parses single-quoted prerelease claudeCodeVersion",
-    extractPiClaudeVersionFromTarball(
-      makeTarGz([{ name: "package/dist/api/anthropic-messages.js", content: "const claudeCodeVersion = '2.2.0-beta.1'\n" }]),
-    ),
-    "2.2.0-beta.1",
-  )
-  eq(
-    "tarball extractor returns null when anthropic-messages.js is absent",
-    extractPiClaudeVersionFromTarball(makeTarGz([{ name: "package/package.json", content: "{}" }])),
-    null,
-  )
-  eq("tarball extractor rejects corrupt non-gzip bytes", extractPiClaudeVersionFromTarball(Buffer.from("not-gzip")), null)
-  eq("tarball extractor rejects empty buffer and null", [extractPiClaudeVersionFromTarball(Buffer.alloc(0)), extractPiClaudeVersionFromTarball(null)], [null, null])
-  eq("tarball extractor rejects oversized buffer", extractPiClaudeVersionFromTarball(Buffer.alloc(10 * 1024 * 1024 + 1)), null)
-
-  let failTarball = false
   let mockBase = ""
   const mockServer = Bun.serve({
     hostname: "127.0.0.1",
@@ -1172,18 +693,6 @@ fs.rmSync(ptmp, { recursive: true, force: true })
       const p = new URL(req.url).pathname
       const j = (obj) => new Response(JSON.stringify(obj), { headers: { "content-type": "application/json" } })
       if (p === "/@openai/codex/latest") return j({ version: "0.170.0" })
-      if (p === "/@anthropic-ai/claude-code/latest") return j({ version: "2.1.350" })
-      if (p === "/@opencode/cli/latest") return j({ version: "2.5.0" })
-      if (p === "/@earendil-works/pi-ai/latest") {
-        return failTarball
-          ? j({ version: "1.9.0", dist: { tarball: `${mockBase}/pi-fail.tgz` } })
-          : j({ version: "1.8.0", dist: { tarball: `${mockBase}/pi-ok.tgz` } })
-      }
-      if (p === "/pi-ok.tgz") {
-        const body = makeTarGz([{ name: "package/dist/api/anthropic-messages.js", content: 'export const claudeCodeVersion = "2.9.99";\n' }])
-        return new Response(body, { headers: { "content-type": "application/gzip", "content-length": String(body.length) } })
-      }
-      if (p === "/pi-fail.tgz") return new Response("boom", { status: 500 })
       return new Response("not found", { status: 404 })
     },
   })
@@ -1203,31 +712,9 @@ fs.rmSync(ptmp, { recursive: true, force: true })
     setRegistry(mockBase)
     const r1 = await fetch(base + "/fetch-versions", { method: "POST" })
     const j1 = await r1.json()
-    eq("fetch-versions ok with tarball extraction", [r1.status, j1.ok, j1.fetched.pi, j1.fetched.piClaude, j1.fetched.opencode], [200, true, "1.8.0", "2.9.99", "2.5.0"])
+    eq("fetch-versions ok for codex", [r1.status, j1.ok, j1.fetched.codex], [200, true, "0.170.0"])
     const v1 = (await (await fetch(base + "/versions")).json()).values
-    eq("versions reflect fetched pi, piClaude, opencode", [
-      [v1.pi.inUse, v1.pi.source],
-      [v1.piClaude.inUse, v1.piClaude.source],
-      [v1.opencode.inUse, v1.opencode.source],
-    ], [
-      ["1.8.0", "fetched"],
-      ["2.9.99", "fetched"],
-      ["2.5.0", "fetched"],
-    ])
-
-    failTarball = true
-    fs.rmSync(versionsPath, { force: true })
-    const r2 = await fetch(base + "/fetch-versions", { method: "POST" })
-    const j2 = await r2.json()
-    eq("fetch-versions falls back when tarball fails", [r2.status, j2.ok, j2.fetched.pi, "piClaude" in j2.fetched], [200, true, "1.9.0", false])
-    const v2 = (await (await fetch(base + "/versions")).json()).values
-    eq("versions keep fetched pi and fallback builtin piClaude", [
-      [v2.pi.inUse, v2.pi.source],
-      [v2.piClaude.inUse, v2.piClaude.source],
-    ], [
-      ["1.9.0", "fetched"],
-      ["2.1.322", "builtin"],
-    ])
+    eq("versions reflect fetched codex", [v1.codex.inUse, v1.codex.source], ["0.170.0", "fetched"])
   } finally {
     mockServer.stop(true)
     setRegistry(null)
