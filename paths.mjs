@@ -8,7 +8,6 @@ const MAGPIE_MARKERS = ["providers.json", "settings.json", "logins.json"]
 const LEGACY_ALLOWLIST = new Set([
   "ua-switcher.json",
   "ua-switcher-versions.json",
-  "ua-switcher-userid.json",
 ])
 
 let given = ""
@@ -74,10 +73,6 @@ export function besideConfig(suffix, env = process.env, home = os.homedir) {
 
 export function versionsPath(env = process.env, home = os.homedir) {
   return besideConfig("-versions.json", env, home)
-}
-
-export function useridPath(env = process.env, home = os.homedir) {
-  return besideConfig("-userid.json", env, home)
 }
 
 function legacyDir(home = os.homedir) {

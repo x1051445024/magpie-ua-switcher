@@ -284,10 +284,17 @@ function normalize(raw) {
   c.excludeProviders = Array.isArray(c.excludeProviders) ? c.excludeProviders.map(String) : [...DEFAULTS.excludeProviders]
   c.providerOverrides = c.providerOverrides && typeof c.providerOverrides === "object" && !Array.isArray(c.providerOverrides) ? c.providerOverrides : {}
   c.overwriteUserHeaders = c.overwriteUserHeaders === true
-  c.profiles = c.profiles && typeof c.profiles === "object" && !Array.isArray(c.profiles) ? c.profiles : {}
+  const rawProfiles = raw && typeof raw === "object" && raw.profiles && typeof raw.profiles === "object" && !Array.isArray(raw.profiles) ? raw.profiles : null
+  c.profiles = sanitizeProfilesFromConfig(c.profiles)
   c.port = Number.isInteger(c.port) && c.port >= 0 && c.port <= 65535 ? c.port : DEFAULT_PORT
   c.log = ["always", "change", "off"].includes(c.log) ? c.log : "change"
   c.profile = typeof c.profile === "string" && c.profile !== "claude-code" ? c.profile : "off"
+  if (rawProfiles && Object.hasOwn(rawProfiles, c.profile) && !Object.hasOwn(c.profiles, c.profile)) c.profile = "off"
+  if (rawProfiles) {
+    for (const [provId, profName] of Object.entries(c.providerOverrides)) {
+      if (Object.hasOwn(rawProfiles, profName) && !Object.hasOwn(c.profiles, profName)) delete c.providerOverrides[provId]
+    }
+  }
   c.applied = c.applied && typeof c.applied === "object" && !Array.isArray(c.applied) ? c.applied : {}
   c.appliedHeaders = c.appliedHeaders && typeof c.appliedHeaders === "object" && !Array.isArray(c.appliedHeaders) ? c.appliedHeaders : {}
   const sessionIds = c.sessionIds ?? {}
@@ -819,7 +826,39 @@ const FORBIDDEN_HEADERS = new Set([
   "transfer-encoding",
   "connection",
 ])
-const RESERVED_PROFILE_IDS = new Set(["off", "__proto__", "constructor", "prototype"])
+const RESERVED_PROFILE_IDS = new Set(["off", "claude-code", "__proto__", "constructor", "prototype"])
+
+function isDisallowedClaudeUa(ua) {
+  return typeof ua === "string" && /^(?:claude-cli|claude-code)\//i.test(ua.trimStart())
+}
+
+function disallowedClaudeHeaderReason(key, val) {
+  const lk = String(key).toLowerCase()
+  if (lk === "user-agent" && isDisallowedClaudeUa(val)) return `${key} 禁止伪装 Claude Code User-Agent`
+  if (lk === "x-anthropic-billing-header") return `禁止使用 Claude Code 计费头：${key}`
+  if (lk.startsWith("x-claude-code-")) return `禁止使用 Claude Code 请求头：${key}`
+  if (lk === "x-app" && String(val).trim().toLowerCase() === "cli") return `禁止伪装 Claude Code 客户端头：X-App: cli`
+  if (
+    lk === "anthropic-beta" &&
+    String(val)
+      .split(",")
+      .some((part) => part.trim().toLowerCase().startsWith("claude-code-"))
+  ) {
+    return `anthropic-beta 禁止包含 claude-code-* 标记`
+  }
+  return ""
+}
+
+function sanitizeProfilesFromConfig(rawProfiles) {
+  if (!rawProfiles || typeof rawProfiles !== "object" || Array.isArray(rawProfiles)) return {}
+  const out = {}
+  for (const [id, p] of Object.entries(rawProfiles)) {
+    try {
+      Object.assign(out, cleanProfiles({ [id]: p }))
+    } catch {}
+  }
+  return out
+}
 
 function cleanExcludes(v) {
   if (!Array.isArray(v)) throw new Error("excludeProviders 必须是数组")
@@ -863,6 +902,8 @@ function cleanHeadersGroup(v, where) {
     if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`${where} 禁止覆盖受保护的请求头：${k}`)
     if (typeof val !== "string" || !val.length || val.length > 512 || CTL_RE.test(val))
       throw new Error(`${where}.${k} 的值必须是 1–512 字符且不含控制字符`)
+    const badHeader = disallowedClaudeHeaderReason(k, val)
+    if (badHeader) throw new Error(`${where}: ${badHeader}`)
     out[k] = val
   }
   return out
@@ -873,6 +914,7 @@ function cleanProfileForm(f, where) {
   const out = {}
   if (f.ua != null) {
     if (typeof f.ua !== "string" || !f.ua.length || f.ua.length > 512 || CTL_RE.test(f.ua)) throw new Error(`${where}.ua 必须是 1–512 字符且不含控制字符`)
+    if (isDisallowedClaudeUa(f.ua)) throw new Error(`${where}.ua 禁止伪装 Claude Code User-Agent`)
     out.ua = f.ua
   }
   if (f.headers) {
@@ -902,6 +944,7 @@ function cleanProfiles(v) {
       one.forms = forms
     } else {
       if (typeof p.ua !== "string" || !p.ua.length || p.ua.length > 512 || CTL_RE.test(p.ua)) throw new Error(`档案 ${id} 的 ua 必须是 1–512 字符且不含控制字符`)
+      if (isDisallowedClaudeUa(p.ua)) throw new Error(`档案 ${id} 的 ua 禁止伪装 Claude Code User-Agent`)
       one.ua = p.ua
       if (p.headers) {
         const g = {}

@@ -399,6 +399,41 @@ for (const ctl of ["\r", "\n", "\0"]) {
   eq(`scalar UA rejects control ${ctl.charCodeAt(0)}`, (await postCfg({ profiles: { badua: { ua: `client/1${ctl}evil` } } })).status, 400)
   eq(`dual UA rejects control ${ctl.charCodeAt(0)}`, (await postCfg({ profiles: { badua: { forms: { openai: { ua: `client/1${ctl}evil` } } } } })).status, 400)
 }
+// Reject Claude Code impersonation in custom profiles via POST /config and ua-switcher.json
+eq("custom profile id claude-code rejected", (await postCfg({ profiles: { "claude-code": { ua: "Safe/1.0" } } })).status, 400)
+eq("custom scalar UA claude-cli/ rejected", (await postCfg({ profiles: { cc1: { ua: "claude-cli/2.1.310 (external, cli)" } } })).status, 400)
+eq("custom scalar UA Claude-Code/ rejected", (await postCfg({ profiles: { cc2: { ua: "  Claude-Code/1.0" } } })).status, 400)
+eq("custom dual form UA claude-cli/ rejected", (await postCfg({ profiles: { cc3: { forms: { anthropic: { ua: "claude-cli/2.1.322" } } } } })).status, 400)
+eq("custom header User-Agent claude-cli/ rejected", (await postCfg({ profiles: { cc4: { ua: "Safe/1.0", headers: { any: { "User-Agent": "claude-cli/2.0.0" } } } } })).status, 400)
+eq("custom header x-anthropic-billing-header rejected", (await postCfg({ profiles: { cc5: { ua: "Safe/1.0", headers: { anthropic: { "x-anthropic-billing-header": "cc_version=2.1" } } } } })).status, 400)
+eq("custom header anthropic-beta claude-code-* rejected", (await postCfg({ profiles: { cc6: { ua: "Safe/1.0", headers: { anthropic: { "anthropic-beta": "oauth-2025-04-20, claude-code-20250219" } } } } })).status, 400)
+eq("custom header X-App: cli rejected", (await postCfg({ profiles: { cc7: { ua: "Safe/1.0", headers: { any: { "X-App": "cli" } } } } })).status, 400)
+eq("custom header X-Claude-Code-* rejected", (await postCfg({ profiles: { cc8: { ua: "Safe/1.0", headers: { any: { "X-Claude-Code-Beta": "1" } } } } })).status, 400)
+{
+  await setProf("off")
+  const diskCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
+  diskCfg.profile = "evil-cc"
+  diskCfg.providerOverrides = { any: "evil-hdr", "p-anthropic": "evil-hdr" }
+  diskCfg.profiles = {
+    "evil-cc": { ua: "claude-cli/2.1.310 (external, cli)" },
+    "evil-hdr": { ua: "Safe/1.0", headers: { anthropic: { "x-anthropic-billing-header": "1", "anthropic-beta": "claude-code-20250219", "x-app": "cli", "X-Claude-Code-Foo": "1" } } },
+    "evil-form": { forms: { anthropic: { ua: "claude-code/1.0" }, openai: { ua: "Safe/1.0" } } },
+    "good-custom": { ua: "GoodCustom/1.0" },
+  }
+  fs.writeFileSync(cfgPath, JSON.stringify(diskCfg))
+  const diskSt = await (await fetch(base + "/state")).json()
+  eq("normalize keeps valid custom profile", "good-custom" in (diskSt.customProfiles ?? {}), true)
+  for (const badId of ["evil-cc", "evil-hdr", "evil-form"]) {
+    eq(`normalize drops ${badId} from state`, badId in (diskSt.customProfiles ?? {}), false)
+    eq(`set ${badId} rejected`, (await setProf(badId)).status, 400)
+  }
+  const appliedClean = await postCfg({})
+  eq("normalize resets disallowed disk profile to off", appliedClean.j.state.profile, "off")
+  eq("normalize drops disallowed disk override", appliedClean.j.state.providerOverrides, {})
+  eq("normalize blocks disallowed custom profile in chat.headers", await apply("any", "@ai-sdk/anthropic"), {})
+  eq("normalize blocks disallowed custom profile on native provider", prov().find((p) => p.id === "p-anthropic")?.headers ?? {}, {})
+  await postCfg({ profiles: {}, providerOverrides: {} })
+}
 await setProf("off")
 
 const csrfPost = await fetch(base + "/set/codex", {
@@ -663,7 +698,10 @@ eq("legacy: copied when the new file is missing", paths.adoptLegacy(moved, home)
 eq("legacy: copy holds the old profile", JSON.parse(fs.readFileSync(moved, "utf8")).profile, "codex")
 fs.writeFileSync(moved, JSON.stringify({ profile: "pi" }))
 eq("legacy: an existing file is never overwritten", [paths.adoptLegacy(moved, home), JSON.parse(fs.readFileSync(moved, "utf8")).profile], ["", "pi"])
-eq("legacy: nothing to copy", paths.adoptLegacy(path.join(ptmp, "xdg", "magpie", "ua-switcher-userid.json"), home), "")
+eq("legacy: nothing to copy", paths.adoptLegacy(path.join(ptmp, "xdg", "magpie", "ua-switcher-versions.json"), home), "")
+fs.writeFileSync(path.join(oldDir, "ua-switcher-userid.json"), "{}")
+eq("legacy: userid file no longer allowlisted", paths.adoptLegacy(path.join(ptmp, "xdg", "magpie", "ua-switcher-userid.json"), home), "")
+eq("paths: useridPath removed", "useridPath" in paths, false)
 eq("legacy: same folder is left alone", paths.adoptLegacy(path.join(oldDir, "ua-switcher.json"), home), "")
 eq("legacy: non-whitelisted file refused", paths.adoptLegacy(path.join(ptmp, "xdg", "magpie", "evil.json"), home), "")
 fs.rmSync(ptmp, { recursive: true, force: true })
