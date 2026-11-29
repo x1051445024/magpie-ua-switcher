@@ -53,7 +53,7 @@ curl -X POST http://127.0.0.1:3426/config -H "content-type: application/json" \
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | 无（真实 Antigravity Hub 只发 UA）；已知构建号才带 `; cl=…` |
 | `off` | 不改写 | 停止改写请求头并还原默认 |
 
-## 配置文件 `~/.config/magpie/ua-switcher.json`
+## 配置文件（`ua-switcher.json`）
 
 ```json
 {
