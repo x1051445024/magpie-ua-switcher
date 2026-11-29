@@ -98,7 +98,7 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | 无（真实 Antigravity Hub 只发 UA）；已知构建号才带 `; cl=…` |
 | `off` | 不改写 | 停止改写请求头与身份元数据并还原默认，但请求仍会经过本插件与 `schema.middleware.mjs`；若不想经过请到 Magpie 插件管理停用本插件 |
 
-## 配置文件 `~/.config/magpie/ua-switcher.json`
+## 配置文件（`ua-switcher.json`）
 
 ```json
 {

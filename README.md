@@ -101,7 +101,7 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | none (the real Hub sends only its UA); `; cl=…` only for known builds |
 | `off` | no rewrite | stops rewriting UA/headers/metadata and restores Magpie defaults; requests still traverse the plugin and `schema.middleware.mjs` unless disabled in Magpie plugin settings |
 
-## Configuration `~/.config/magpie/ua-switcher.json`
+## Configuration (`ua-switcher.json`)
 
 ```json
 {
