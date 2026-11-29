@@ -35,6 +35,7 @@ const prov = () => JSON.parse(fs.readFileSync(provPath, "utf8")).providers
 const { default: plugin, _internal } = await import("./index.mjs")
 const { resetMagpieDir } = await import("./paths.mjs")
 const UASwitcherPlugin = plugin.server
+const sigListenersBefore = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]
 const logs = []
 const hooks = await UASwitcherPlugin({ client: { app: { log: async (o) => logs.push(o.message) } }, directory: os.homedir() }, {})
 const chatHeaders = hooks["chat.headers"]
@@ -43,6 +44,7 @@ const JSON_HDR = { "Content-Type": "application/json" }
 const postJson = (url, body = {}) => fetch(url, { method: "POST", headers: JSON_HDR, body: JSON.stringify(body) })
 let base = ""
 const setProf = (name) => postJson(base + "/set/" + name)
+const setOverrides = (providerOverrides) => postJson(base + "/config", { providerOverrides })
 
 let failures = 0
 function eq(name, got, want) {
@@ -67,6 +69,7 @@ async function apply(provider, npm) {
 let asarPath = ""
 try {
 eq("default export is OpenCode plugin object", typeof plugin === "object" && typeof plugin.server === "function", true)
+eq("no SIGINT/SIGTERM handlers added", [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")], sigListenersBefore)
 eq("hook registered", typeof chatHeaders, "function")
 eq("off leaves headers untouched", await apply("any", "@ai-sdk/anthropic"), {})
 
@@ -77,6 +80,12 @@ eq("state endpoint", (await (await fetch(base + "/state")).json()).profile, "off
 eq("set via GET rejected (CSRF)", (await fetch(base + "/set/codex")).status, 405)
 eq("set without json content-type rejected", (await fetch(base + "/set/codex", { method: "POST" })).status, 415)
 eq("set via http", (await (await setProf("codex")).json()).profile, "codex")
+
+// Global profile covers native providers only; plugin-served providers require explicit override
+for (const pluginProv of ["kiro", "cursor", "opencode-go", "any", "constructor"]) {
+  eq(`global codex leaves plugin-host ${pluginProv} untouched`, await apply(pluginProv, "@ai-sdk/anthropic"), {})
+}
+await setOverrides({ any: "codex", constructor: "codex" })
 
 // codex × protocols
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -93,10 +102,11 @@ await chatHeaders(msg("any", "@ai-sdk/openai"), mixedHookHeaders)
 eq("hook has one UA regardless of case", Object.keys(mixedHookHeaders.headers).filter((k) => k.toLowerCase() === "user-agent"), ["User-Agent"])
 eq("hook has one originator regardless of case", Object.keys(mixedHookHeaders.headers).filter((k) => k.toLowerCase() === "originator"), ["originator"])
 eq("hook preserves unrelated header", mixedHookHeaders.headers["X-Keep"], "mine")
-eq("prototype-named provider uses the global profile", String((await apply("constructor", "@ai-sdk/openai"))["User-Agent"]).startsWith("codex_cli_rs/"), true)
+eq("prototype-named provider applies explicit override", String((await apply("constructor", "@ai-sdk/openai"))["User-Agent"]).startsWith("codex_cli_rs/"), true)
 
 // claude-code
 await setProf("claude-code")
+await setOverrides({ any: "claude-code" })
 h = await apply("any", "@ai-sdk/anthropic")
 eq("claude-code ua", h["User-Agent"], "claude-cli/2.1.310 (external, cli)")
 eq("claude-code x-app", h["X-App"], "cli")
@@ -110,22 +120,28 @@ eq("claude-code openai no dangerous-direct-browser-access", "anthropic-dangerous
 
 // pi dual form
 await setProf("pi")
+await setOverrides({ any: "pi" })
 eq("pi anthropic ua", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.1.322")
 h = await apply("any", "@ai-sdk/openai")
 eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("pi openai originator", h["originator"], "pi")
 eq("pi openai beta", h["OpenAI-Beta"], "responses=experimental")
-h = await apply("any", "@ai-sdk/openai")
-eq("pi openai ua shape", /^pi\/1\.7\.0 \(.+; node\/v22\.14\.0; .+\)$/.test(h["User-Agent"] ?? ""), true)
-eq("pi openai originator", h["originator"], "pi")
-eq("pi openai beta", h["OpenAI-Beta"], "responses=experimental")
 
-// zcode profile & default exclusion
+// zcode profile & default exclusion + no X-Device-Mid leakage
+const zcodeMidFile = path.join(taskTestRoot, "zcode-device-mid")
+fs.writeFileSync(zcodeMidFile, "secret-device-mid-123\n")
 await setProf("zcode")
-eq("zcode provider excluded by default", await apply("zcode", "@ai-sdk/anthropic"), {})
+await setOverrides({ zcode: "codex", other: "zcode" })
+eq("zcode provider excluded by default even with override", await apply("zcode", "@ai-sdk/anthropic"), {})
 h = await apply("other", "@ai-sdk/anthropic")
 eq("zcode profile ua", h["User-Agent"], "ZCode/3.16.3 ai-sdk/anthropic/3.0.81")
 eq("zcode profile referer", h["HTTP-Referer"], "https://zcode.z.ai")
+eq("zcode profile omits X-Device-Mid", "X-Device-Mid" in h, false)
+{
+  const zp = prov().find((p) => p.id === "p-anthropic")?.headers ?? {}
+  eq("zcode native anthropic omits X-Device-Mid", "X-Device-Mid" in zp, false)
+}
+fs.rmSync(zcodeMidFile, { force: true })
 
 // provider overrides + hot file edit
 const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
@@ -133,18 +149,21 @@ cfg.providerOverrides = { newapi: "codex" }
 fs.writeFileSync(cfgPath, JSON.stringify(cfg))
 h = await apply("newapi", "@ai-sdk/anthropic")
 eq("override newapi→codex", String(h["User-Agent"]).startsWith("codex_cli_rs/"), true)
-eq("other provider keeps global", String((await apply("other", "@ai-sdk/anthropic"))["User-Agent"]).startsWith("ZCode/"), true)
+eq("un-overridden plugin provider stays untouched", await apply("other", "@ai-sdk/anthropic"), {})
 
 // custom profile from config
 cfg.profiles = { "my-relay": { label: "My Relay", ua: "MyAgent/1.0", headers: { any: { "X-Tag": "hi" } } } }
+cfg.providerOverrides = { any: "my-relay" }
 fs.writeFileSync(cfgPath, JSON.stringify(cfg))
 await setProf("my-relay")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("custom ua", h["User-Agent"], "MyAgent/1.0")
 eq("custom header", h["X-Tag"], "hi")
+await setOverrides({})
 
 // version pinning beats built-ins; /versions exposes what is in use
 await setProf("codex")
+await setOverrides({ any: "codex" })
 const cfgV = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 cfgV.versions = { codex: "9.9.9" }
 fs.writeFileSync(cfgPath, JSON.stringify(cfgV))
@@ -364,12 +383,12 @@ fs.renameSync(provPath, provPath + ".away")
 st0 = await (await fetch(base + "/state")).json()
 eq("state says providers.json is missing", [st0.providers.map((p) => p.id), st0.providersError], [["zcode"], "not found"])
 fs.renameSync(provPath + ".away", provPath)
-let rc = await postCfg({ versions: { codex: "8.8.8" } })
+let rc = await postCfg({ versions: { codex: "8.8.8" }, providerOverrides: { any: "codex" } })
 eq("config saves pins", rc.j.ok, true)
 await setProf("codex")
 h = await apply("any", "@ai-sdk/anthropic")
 eq("config pin wins", String(h["User-Agent"]).startsWith("codex_cli_rs/8.8.8 ("), true)
-rc = await postCfg({ versions: { codex: "" } })
+rc = await postCfg({ versions: { codex: "" }, providerOverrides: {} })
 eq("config clears pins", rc.j.state.versions.values.codex.source, "builtin")
 
 eq("bad id rejected", (await postCfg({ profiles: { "bad id!": { ua: "x/1" } } })).status, 400)
@@ -418,7 +437,7 @@ const badCtPost = await fetch(base + "/config", {
 })
 eq("config text/plain simple request rejected", badCtPost.status, 415)
 
-rc = await postCfg({ profiles: { mycli: { label: "MyCli", ua: "MyCli/2.0", headers: { any: { "X-T": "1" } } } } })
+rc = await postCfg({ profiles: { mycli: { label: "MyCli", ua: "MyCli/2.0", headers: { any: { "X-T": "1" } } } }, providerOverrides: { any: "mycli" } })
 eq("config saves custom profile", rc.j.ok, true)
 await setProf("mycli")
 h = await apply("any", "@ai-sdk/anthropic")
@@ -427,16 +446,16 @@ eq("custom via config header", h["X-T"], "1")
 ps = Object.fromEntries(prov().map((p) => [p.id, p]))
 eq("native rewritten per custom", ps["p-responses"].headers["User-Agent"], "MyCli/2.0")
 
-rc = await postCfg({ excludeProviders: ["zcode", "other"], providerOverrides: {} })
+rc = await postCfg({ excludeProviders: ["zcode", "other"], providerOverrides: { other: "mycli" } })
 eq("config saves excludes", rc.j.state.excludeProviders, ["zcode", "other"])
 eq("excluded other untouched", await apply("other", "@ai-sdk/anthropic"), {})
-rc = await postCfg({ excludeProviders: ["zcode"] })
+rc = await postCfg({ excludeProviders: ["zcode"], providerOverrides: {} })
 eq("config restores excludes", rc.j.state.excludeProviders, ["zcode"])
 await setProf("off")
 rc = await postCfg({ profiles: {} })
 eq("config deletes custom profiles", rc.j.state.customProfiles, {})
 
-rc = await postCfg({ versions: { pi: "2.2.0" } })
+rc = await postCfg({ versions: { pi: "2.2.0" }, providerOverrides: { any: "pi" } })
 eq("config saves pi pin", rc.j.ok, true)
 await setProf("pi")
 eq("pinned pi version wins on openai", String((await apply("any", "@ai-sdk/openai"))["User-Agent"]).startsWith("pi/2.2.0 ("), true)
@@ -444,11 +463,12 @@ eq("pi anthropic keeps piClaude while only pi is pinned", (await apply("any", "@
 rc = await postCfg({ versions: { piClaude: "2.2.0" } })
 eq("config saves piClaude pin", rc.j.ok, true)
 eq("pinned piClaude version wins on anthropic", (await apply("any", "@ai-sdk/anthropic"))["User-Agent"], "claude-cli/2.2.0")
-rc = await postCfg({ versions: { pi: "", piClaude: "" } })
+rc = await postCfg({ versions: { pi: "", piClaude: "" }, providerOverrides: {} })
 eq("config clears pi and piClaude pins", rc.j.ok, true)
 
 // opencode profile: OpenCode v2 CLI UA + opencode identity/session headers
 await setProf("opencode")
+await setOverrides({ any: "opencode" })
 h = await apply("any", "@ai-sdk/anthropic")
 eq("opencode ua", h["User-Agent"], "opencode/latest/2.4.2/cli")
 eq("opencode referer", h["HTTP-Referer"], "https://opencode.ai/")
@@ -470,6 +490,7 @@ eq("removed bun version key rejected", (await postCfg({ versions: { bun: "1.4.4"
 
 // antigravity profile: Hub UA only, cl= only for known builds
 await setProf("antigravity")
+await setOverrides({ any: "antigravity" })
 h = await apply("any", "@ai-sdk/anthropic")
 eq("antigravity ua shape", /^antigravity\/hub\/\d+\.\d+\.\d+ \(aidev_client; os_type=\w+; arch=\w+\)$/.test(h["User-Agent"] ?? ""), true)
 eq("antigravity sends no extra headers", Object.keys(h), ["User-Agent"])
@@ -477,7 +498,7 @@ rc = await postCfg({ versions: { antigravity: "2.24.0" } })
 eq("antigravity pin accepted", rc.j.ok, true)
 h = await apply("any", "@ai-sdk/openai")
 eq("antigravity known cl", String(h["User-Agent"]).includes("; cl=1000335682)"), true)
-rc = await postCfg({ versions: { antigravity: "" } })
+rc = await postCfg({ versions: { antigravity: "" }, providerOverrides: {} })
 eq("antigravity pin cleared", rc.j.ok, true)
 
 // asar reader — antigravity version detection anchors on it

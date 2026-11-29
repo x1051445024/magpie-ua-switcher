@@ -8,8 +8,8 @@ English docs: [README.md](README.md)。
 
 magpie 有两条上游请求路径，本插件各覆盖一条：
 
-1. **原生 provider**（providers.json 里的 API-key 条目，如中转站，由 magpie 的 Go 侧直接发请求）：切换档案时，插件把解析出的头写进对应条目的 `headers` 字段。文件确实变化后，通过 Magpie 宿主现有的协议事件通知主进程清除供应商缓存，不改登录数据，也不重启宿主；切换响应会等待通知发送完成。切回 `off` 也会通知，头未变化时不通知。运行在无法识别的宿主外部时，回退到只更新 `plugins.json` 时间戳、保持内容不变的方式。模型级请求头以及 `passHeaders` 明确选中的客户端请求头可能优先。头名称按大小写不敏感匹配。切回 `off` 时，只在当前值仍与插件写入值一致的情况下恢复覆盖前的值；后续手工修改会保留。旧版只记录键名，无法恢复本次修复前已被覆盖的值。
-2. **插件宿主路径的 provider**（如 zcode-auth 声明的 zcode）：通过 `chat.headers` 钩子注入，优先级最高，逐请求生效。
+1. **原生 provider**（`providers.json` 里的 API-key 条目，如中转站，由 magpie 的 Go 侧直接发请求）：切换档案时，插件把解析出的头写进对应条目的 `headers` 字段。模型级请求头以及 `passHeaders` 明确选中的客户端请求头可能优先。头名称按大小写不敏感匹配。切回 `off` 时立即恢复覆盖前的值（前提是当前值仍与插件写入值一致，后续手工修改会保留）；插件退出/停用时的自动还原属于尽力而为（若进程超时被强杀或崩溃，exit 钩子不会执行，需切回 `off` 或手工清理）。
+2. **插件宿主路径的 provider**（由其他插件声明，如 `kiro`、`cursor`、`opencode-go`、`opencode-zcode-auth`）：默认不跟随全局档案，仅在 `providerOverrides` 中显式指定该供应商时通过 `chat.headers` 钩子逐请求生效。
 
 第三个字段：当生效档案是 `claude-code`（或 pi 的 anthropic 形态）时，插件把 Claude Code 的 `metadata.user_id` 写进 **Messages 线路 provider 的 `extraBody`**，由 magpie 自己在请求发出前合进请求体。从 1.8.8 起，编码跟随实际生效的 User-Agent：`claude-cli/2.1.78` 及以上使用含 `device_id`、`account_uuid`、`session_id` 的 JSON 字符串；旧版本保留 `user_..._account_..._session_...` 字符串。版本钉死和按 provider 覆盖切换格式时保留同一组身份字段。设备和账号基底持久化在配置同目录，会话 UUID 在宿主重启或四小时窗口后轮换。客户端自带的 metadata 和手工配置的身份会保留。可在网页「Provider 设置」里关闭注入（配置项 `injectMetadata`）。
 
@@ -93,7 +93,7 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 | `codex` | `codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`、会话指纹 `x-codex-window-id`/`session-id`（UUID，满足 Sub2API `codex_cli_only` 引擎指纹硬门）；responses 协议另带 `OpenAI-Beta: responses=experimental` |
 | `claude-code` | `claude-cli/2.1.310 (external, cli)` | `X-App: cli`；anthropic 协议另带 `anthropic-version`、`anthropic-beta: claude-code-20250219,…`、`X-Stainless-*` 全套 |
 | `pi` | anthropic 端点 `claude-cli/2.1.322`；responses/默认端点 `pi/1.7.0 (win32; node/v22.14.0; x64)` | 与真实 `@earendil-works/pi-ai` 行为一致，按协议自动切换（`piClaude` 自动同步自 `anthropic-messages.js`） |
-| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`、`X-ZCode-*`、`X-Device-Mid`（读本机真实设备 id）等 |
+| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`、`X-ZCode-*` 等 |
 | `opencode` | `opencode/latest/2.4.2/cli` | `HTTP-Referer: https://opencode.ai/`、`X-Title/X-Source: opencode`、v2 会话头 `x-opencode-session-id`/`x-opencode-session`/`x-opencode-client`/`X-Session-Id`/`x-session-affinity`（`ses_<64hex>`，持久化以跨宿主重载保持稳定） |
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | 无（真实 Antigravity Hub 只发 UA）；已知构建号才带 `; cl=…` |
 | `off` | 不改写 | 停止改写请求头与身份元数据并还原默认，但请求仍会经过本插件与 `schema.middleware.mjs`；若不想经过请到 Magpie 插件管理停用本插件 |
