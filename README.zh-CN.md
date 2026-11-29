@@ -8,8 +8,8 @@ English docs: [README.md](README.md)。
 
 magpie 有两条上游请求路径，本插件各覆盖一条：
 
-1. **原生 provider**（`providers.json` 里的 API-key 条目，如中转站，由 magpie 的 Go 侧直接发请求）：切换档案时，插件把解析出的头写进对应条目的 `headers` 字段。模型级请求头以及 `passHeaders` 明确选中的客户端请求头可能优先。头名称按大小写不敏感匹配。切回 `off` 时，只在当前值仍与插件写入值一致的情况下恢复覆盖前的值；后续手工修改会保留。
-2. **插件宿主路径的 provider**（如 `opencode-zcode-auth` 声明的 `zcode`）：通过 `chat.headers` 钩子注入，优先级最高，逐请求生效。
+1. **原生 provider**（`providers.json` 里的 API-key 条目，如中转站，由 magpie 的 Go 侧直接发请求）：切换档案时，插件把解析出的头写进对应条目的 `headers` 字段。模型级请求头以及 `passHeaders` 明确选中的客户端请求头可能优先。头名称按大小写不敏感匹配。切回 `off` 时立即恢复覆盖前的值（前提是当前值仍与插件写入值一致，后续手工修改会保留）；插件退出/停用时的自动还原属于尽力而为（若进程超时被强杀或崩溃，exit 钩子不会执行，需切回 `off` 或手工清理）。
+2. **插件宿主路径的 provider**（由其他插件声明，如 `kiro`、`cursor`、`opencode-go`、`opencode-zcode-auth`）：默认不跟随全局档案，仅在 `providerOverrides` 中显式指定该供应商时通过 `chat.headers` 钩子逐请求生效。
 
 协议自适应：按 provider/模型的 SDK 包或 `providers.json` 的 wire 字段识别 `anthropic` / `openai(responses)` 协议，仅在对应协议上附加专属伴随头（如 `OpenAI-Beta: responses=experimental`）。
 
@@ -48,7 +48,7 @@ curl -X POST http://127.0.0.1:3426/config -H "content-type: application/json" \
 |---|---|---|
 | `codex` | `codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`、会话指纹 `x-codex-window-id`/`session-id`；responses 协议另带 `OpenAI-Beta: responses=experimental` |
 | `pi` | `pi/1.7.0 (win32; node/v22.14.0; x64)` | `originator: pi`；responses 协议另带 `OpenAI-Beta: responses=experimental` |
-| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`、`X-ZCode-*`、`X-Device-Mid` 等 |
+| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`、`X-ZCode-*` 等 |
 | `opencode` | `opencode/latest/2.4.2/cli` | `HTTP-Referer: https://opencode.ai/`、`X-Title/X-Source: opencode`、v2 会话头 |
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | 无（真实 Antigravity Hub 只发 UA）；已知构建号才带 `; cl=…` |
 | `off` | 不改写 | 停止改写请求头并还原默认 |

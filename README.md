@@ -8,8 +8,8 @@ Switch the **User-Agent (and companion identity headers) that [magpie](https://g
 
 magpie has two upstream paths, and this plugin covers both:
 
-1. **Native providers** (API-key entries in `providers.json`, e.g. relay stations — fetched by magpie's Go side): on every switch the plugin writes the resolved headers into each provider's `headers` field. Model-specific headers and client headers explicitly selected by `passHeaders` can take precedence. Header names are matched case-insensitively. Switching to `off` restores overwritten values while the current value still matches what the plugin wrote; later manual edits are preserved.
-2. **Plugin-host providers** (declared by plugins such as `opencode-zcode-auth`): rewritten per request through the `chat.headers` hook, which wins over every other header source.
+1. **Native providers** (API-key entries in `providers.json`, e.g. relay stations — fetched by magpie's Go side): on every switch the plugin writes the resolved headers into each provider's `headers` field. Model-specific headers and client headers explicitly selected by `passHeaders` can take precedence. Header names are matched case-insensitively. Switching to `off` restores overwritten values immediately while the current value still matches what the plugin wrote; later manual edits are preserved. Restoring on plugin exit/disable is best-effort (a force-kill after timeout or a crash skips exit handlers, leaving headers until switched to `off` or cleaned manually).
+2. **Plugin-host providers** (declared by other plugins such as `kiro`, `cursor`, `opencode-go`, or `opencode-zcode-auth`): untouched by the global profile; rewritten per request through the `chat.headers` hook only when explicitly named in `providerOverrides`, which wins over every other header source.
 
 Protocol-aware: the plugin detects the wire protocol (`anthropic` / `openai-responses`) per request and only attaches protocol-appropriate companion headers (`OpenAI-Beta: responses=experimental`, `originator` for responses).
 
@@ -62,7 +62,7 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 |---|---|---|
 | `codex` | `codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`, session fingerprint `x-codex-window-id` and `session-id`; on the responses wire also `OpenAI-Beta: responses=experimental` |
 | `pi` | `pi/1.7.0 (win32; node/v22.14.0; x64)` | `originator: pi`; on the responses wire also `OpenAI-Beta: responses=experimental` |
-| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`, `X-ZCode-*`, `X-Device-Mid` (read from the local device id when present) |
+| `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`, `X-ZCode-*` |
 | `opencode` | `opencode/latest/2.4.2/cli` | `HTTP-Referer: https://opencode.ai/`, `X-Title`/`X-Source: opencode`, v2 session headers `x-opencode-session-id`/`x-opencode-session`/`x-opencode-client`/`X-Session-Id`/`x-session-affinity` |
 | `antigravity` | `antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64)` | none (the real Hub sends only its UA); `; cl=…` only for known builds |
 | `off` | no rewrite | stops rewriting UA/headers and restores Magpie defaults |
@@ -86,7 +86,7 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 
 - `profile` — the global profile (what the web page and curl change).
 - `excludeProviders` — providers never rewritten. `zcode` is excluded by default: Z.ai requires the ZCode client identity.
-- `providerOverrides` — per-provider overrides, e.g. `{"newapi": "codex"}`.
+- `providerOverrides` — per-provider overrides, e.g. `{"newapi": "codex"}` (also required to rewrite plugin-host providers via `chat.headers`).
 - `port` — web listener port. Managed installs synchronize it from Magpie plugin `options.port`, defaulting to 3426.
 - `log` — `change` (default, one line when the effective profile changes) | `always` | `off`.
 - `autoVersions` / `updateEveryHours` / `registry` — npm auto-update for `codex` (`@openai/codex`): on/off, fetch interval in hours, optional custom registry tried first.

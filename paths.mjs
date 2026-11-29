@@ -80,14 +80,6 @@ export function useridPath(env = process.env, home = os.homedir) {
   return besideConfig("-userid.json", env, home)
 }
 
-export function toolsLogPath(env = process.env, home = os.homedir) {
-  return besideConfig("-tools.json", env, home)
-}
-
-export function zcodeMidPath(env = process.env, home = os.homedir) {
-  return path.join(magpieDir(env, home), "zcode-device-mid")
-}
-
 function legacyDir(home = os.homedir) {
   const h = typeof home === "function" ? home() : home
   return path.join(h, ".config", "magpie")

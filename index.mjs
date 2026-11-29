@@ -25,7 +25,6 @@ import {
   providersPath,
   useMagpieDir,
   versionsPath,
-  zcodeMidPath,
 } from "./paths.mjs"
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -42,28 +41,23 @@ const PKG_VERSION = typeof PKG_META.version === "string" && PKG_META.version ? P
 let CONFIG_PATH = configPath()
 let PROVIDERS_PATH = providersPath()
 let VERSIONS_PATH = versionsPath()
-let ZCODE_DEVICE_MID_PATH = zcodeMidPath()
 
 let cache = { mtime: -1, cfg: null }
 let versionsCache = { mtime: -1, data: null }
 let providersUiCache = { mtime: -1, list: null, error: null } // read-only once cached
-let zcodeMidCache = { checkedAt: 0, mid: "" }
 let skippedUserHeaders = Object.create(null)
 
 function refreshPaths() {
   const nextCfg = configPath()
   const nextProv = providersPath()
   const nextVer = versionsPath()
-  const nextMid = zcodeMidPath()
-  if (nextCfg !== CONFIG_PATH || nextProv !== PROVIDERS_PATH || nextVer !== VERSIONS_PATH || nextMid !== ZCODE_DEVICE_MID_PATH) {
+  if (nextCfg !== CONFIG_PATH || nextProv !== PROVIDERS_PATH || nextVer !== VERSIONS_PATH) {
     CONFIG_PATH = nextCfg
     PROVIDERS_PATH = nextProv
     VERSIONS_PATH = nextVer
-    ZCODE_DEVICE_MID_PATH = nextMid
     cache = { mtime: -1, cfg: DEFAULTS }
     versionsCache = { mtime: -1, data: null }
     providersUiCache = { mtime: -1, list: null, error: null }
-    zcodeMidCache = { checkedAt: 0, mid: "" }
     skippedUserHeaders = Object.create(null)
   }
 }
@@ -141,18 +135,6 @@ const CODEX_OS_SEG = `${OS_TYPE} ${os.release()}; ${RUST_ARCH}`
 const TERMINAL =
   process.env.TERM_PROGRAM ||
   (process.env.WT_SESSION ? "WindowsTerminal" : os.platform() === "win32" ? "WindowsTerminal" : "xterm-256color")
-
-function getZcodeDeviceMid() {
-  const now = Date.now()
-  if (now - zcodeMidCache.checkedAt < 10_000) return zcodeMidCache.mid
-  zcodeMidCache.checkedAt = now
-  try {
-    zcodeMidCache.mid = fs.readFileSync(zcodeMidPath(), "utf8").trim()
-  } catch {
-    zcodeMidCache.mid = ""
-  }
-  return zcodeMidCache.mid
-}
 
 // Header sets matching the real clients. Built per call from the effective
 // versions, so a background version refresh changes the UA without a reload.
@@ -232,9 +214,6 @@ function builtinProfiles(V, sessionIds = {}) {
       },
     },
   }
-  // The real device id magpie's zcode-auth uses, when present.
-  const mid = getZcodeDeviceMid()
-  if (mid) profiles.zcode.headers.anthropic["X-Device-Mid"] = mid
   return profiles
 }
 
@@ -787,11 +766,17 @@ async function chatHeaders(msg, out) {
         bindAttempt(false)
       } catch {}
     }
-    const providerID = String(msg?.message?.model?.providerID ?? msg?.provider?.info?.id ?? "")
-    if (providerID && cfg.excludeProviders.includes(providerID)) return
-    const wanted = wantedProfile(cfg, providerID)
+    const providerID = String(msg?.message?.model?.providerID ?? msg?.model?.providerID ?? msg?.provider?.info?.id ?? msg?.provider?.id ?? "")
+    if (!providerID || cfg.excludeProviders.includes(providerID)) return
+    // Global profile covers native providers only; plugin-served providers
+    // keep their vendor identity unless explicitly named in providerOverrides.
+    if (!Object.hasOwn(cfg.providerOverrides, providerID)) {
+      if (cfg.log === "always") note(`${providerID}: untouched (plugin-host provider requires explicit override)`, "info", false)
+      return
+    }
+    const wanted = cfg.providerOverrides[providerID]
     if (!wanted || wanted === "off") {
-      if (cfg.log === "always") note(`${providerID || "?"}: off (magpie default UA)`, "info", false)
+      if (cfg.log === "always") note(`${providerID}: off (magpie default UA)`, "info", false)
       return
     }
     const profile = effectiveProfiles(cfg)[wanted]
@@ -1250,8 +1235,6 @@ function detachLifecycleHooks() {
   if (!lifecycleHooked) return
   lifecycleHooked = false
   process.removeListener("exit", onProcessExit)
-  process.removeListener("SIGINT", onProcessSignal)
-  process.removeListener("SIGTERM", onProcessSignal)
 }
 
 function stop({ restore = false } = {}) {
@@ -1278,17 +1261,10 @@ function onProcessExit() {
   stop({ restore: true })
 }
 
-function onProcessSignal() {
-  stop({ restore: true })
-  process.exit(0)
-}
-
 function attachLifecycleHooks() {
   if (lifecycleHooked) return
   lifecycleHooked = true
   process.on("exit", onProcessExit)
-  process.on("SIGINT", onProcessSignal)
-  process.on("SIGTERM", onProcessSignal)
 }
 
 function scheduleStartupBindRetries() {
