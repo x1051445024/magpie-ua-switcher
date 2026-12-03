@@ -11,7 +11,7 @@ magpie has two upstream paths, and this plugin covers both:
 1. **Native providers** (API-key entries in `providers.json`, e.g. relay stations — fetched by magpie's Go side): on every switch the plugin writes the resolved headers into each provider's `headers` field. Model-specific headers and client headers explicitly selected by `passHeaders` can take precedence. Header names are matched case-insensitively. Switching to `off` restores overwritten values immediately while the current value still matches what the plugin wrote; later manual edits are preserved. Restoring on plugin exit/disable is best-effort (a force-kill after timeout or a crash skips exit handlers, leaving headers until switched to `off` or cleaned manually).
 2. **Plugin-host providers** (declared by other plugins such as `kiro`, `cursor`, `opencode-go`, or `opencode-zcode-auth`): untouched by the global profile; rewritten per request through the `chat.headers` hook only when explicitly named in `providerOverrides`, which wins over every other header source.
 
-A third field completes the picture: while the effective profile is `claude-code` (or pi's anthropic form), the plugin writes Claude Code's `metadata.user_id` into each **Messages-wire provider's `extraBody`** in `providers.json`, and magpie merges it into the body itself as the request goes out. Since 1.8.8, its encoding follows the effective User-Agent: `claude-cli/2.1.78` and newer use a JSON string containing `device_id`, `account_uuid`, and `session_id`; older versions keep the legacy `user_..._account_..._session_...` string. Version pins and per-provider overrides keep the same identity components when switching formats. The device/account base is persisted beside the config; the session UUID rotates on host restart or after a four-hour window. Client-sent metadata and manually configured identities are preserved. Turn injection off in the web UI's Provider settings (`injectMetadata`).
+A third field completes the picture: while the effective profile is `claude-code` (or pi's anthropic form), the plugin writes Claude Code's `metadata.user_id` into each **Messages-wire provider's `extraBody`** in `providers.json`, and while the effective profile is `codex`, it writes Codex CLI's `client_metadata` (`x-codex-installation-id`, `session_id`, `thread_id`, `x-codex-window-id`) into each **Responses-wire provider's `extraBody`**; magpie merges them into the body itself as the request goes out. Since 1.8.8, Claude Code's `user_id` encoding follows the effective User-Agent: `claude-cli/2.1.78` and newer use a JSON string containing `device_id`, `account_uuid`, and `session_id`; older versions keep the legacy `user_..._account_..._session_...` string. Version pins and per-provider overrides keep the same identity components when switching formats. The device/account base is persisted beside the config; the session UUID rotates on host restart or after a four-hour window. Client-sent metadata and manually configured identities are preserved. Turn injection off in the web UI's Provider settings (`injectMetadata`).
 
 ### Claude Code billing block (1.9.0)
 
@@ -93,7 +93,7 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 
 | id | User-Agent | companion headers |
 |---|---|---|
-| `codex` | `codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`, session fingerprint `x-codex-window-id` and `session-id` (UUID, satisfies Sub2API `codex_cli_only` engine fingerprint gate); on the responses wire also `OpenAI-Beta: responses=experimental` |
+| `codex` | `codex_cli_rs/0.173.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`, `version`, `x-codex-installation-id`, `x-codex-window-id` (`<uuid>:0`), `session-id`, `thread-id`, `x-client-request-id`; on the responses wire also `OpenAI-Beta: responses=experimental` and `extraBody.client_metadata` |
 | `claude-code` | `claude-cli/2.1.310 (external, cli)` | `X-App: cli`; on anthropic also `anthropic-version`, `anthropic-beta: claude-code-20250219,…`, full `X-Stainless-*` set |
 | `pi` | anthropic endpoints: `claude-cli/2.1.322`; responses/default endpoints: `pi/1.7.0 (win32; node/v22.14.0; x64)` | matches real `@earendil-works/pi-ai` stealth/native behavior per protocol (`piClaude` synced from `anthropic-messages.js`) |
 | `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`, `X-ZCode-*` |
@@ -127,12 +127,12 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 - `selfcheck` — self-test mode, see below.
 - `autoVersions` / `updateEveryHours` / `registry` — the npm auto-update: on/off, fetch interval in hours, an extra registry tried first.
 - `versions` — hand pins, e.g. `{"codex": "0.170.0"}`; always beats a fetched value.
-- `injectMetadata` — default true. Write Claude Code's `metadata.user_id` as `extraBody` on the Messages providers of a Claude Code profile; off removes what the plugin wrote and touches nothing else.
+- `injectMetadata` — default true. Write Claude Code's `metadata.user_id` on Messages providers and Codex CLI's `client_metadata` on Responses providers as `extraBody`; off removes what the plugin wrote and touches nothing else.
 - `claudeBilling` — default false. Enable final-wire loopback forwarding for supported native Claude Messages providers; the Web UI shows affected providers and unsupported network settings.
 - `overwriteUserHeaders` — default `false`. Global profile switches skip providers that already define colliding user headers (such as a custom `User-Agent`), unless overridden per provider in `providerOverrides` or this option is enabled.
 - `profiles` — custom profiles, merged over the built-ins. Single form: `{ "label", "ua", "headers": { "any": {}, "anthropic": {}, "openai": {} } }`; per-protocol forms: `forms: { anthropic, openai, default }`.
 - `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling` — internal bookkeeping of original/written headers, metadata and forwarding URLs in `providers.json`; don't edit by hand or restore an older ledger while keeping newer provider configuration.
-- `sessionIds` — internal Codex and opencode session identifiers, persisted so host reloads do not regenerate headers and trigger repeated reloads.
+- `sessionIds` — internal Codex (`codex`, `codexInstallation`) and opencode (`opencode`) identifiers, persisted so host reloads do not regenerate headers/metadata and trigger repeated reloads.
 
 ### Network access
 

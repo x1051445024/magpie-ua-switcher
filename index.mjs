@@ -96,7 +96,7 @@ const DEFAULT_PORT = 3426
 // fetched value. zcode and aiSdk ship no public npm package to track, so they
 // move only when bumped here or pinned.
 const DEFAULT_VERSIONS = {
-  codex: "0.164.0",
+  codex: "0.173.0",
   "claude-code": "2.1.310",
   pi: "1.7.0", // pi's own CLI/SDK version (OpenAI / non-Anthropic UA)
   piClaude: "2.1.322", // claude-cli version pi presents on Anthropic-style APIs (from @earendil-works/pi-ai)
@@ -138,9 +138,12 @@ function newOpencodeSessionId() {
 }
 const OPENCODE_SESSION_ID = newOpencodeSessionId()
 
-// Official codex_cli_rs generates an ephemeral window UUID on start and sends
-// companion fingerprint headers (x-codex-window-id, session-id). Strict upstream
-// gateways (such as Sub2API with codex_cli_only enabled) check this fingerprint gate.
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+// Official codex_cli_rs generates an ephemeral thread/session UUID on start,
+// persists an installation UUID, and sends companion fingerprint headers plus
+// Responses client_metadata. Strict upstream gateways (such as Sub2API or
+// new.sharedchat.cc with codex_access_restricted) check these fields.
 function newCodexSessionId() {
   try {
     return randomUUID()
@@ -152,6 +155,31 @@ function newCodexSessionId() {
   }
 }
 const CODEX_SESSION_ID = newCodexSessionId()
+const CODEX_INSTALLATION_ID = newCodexSessionId()
+const CODEX_METADATA_PROFILES = new Set(["codex"])
+const CODEX_CLIENT_METADATA_KEYS = ["x-codex-installation-id", "session_id", "thread_id", "x-codex-window-id"]
+
+function buildCodexClientMetadata(sessionId, installId) {
+  return {
+    "x-codex-installation-id": installId,
+    session_id: sessionId,
+    thread_id: sessionId,
+    "x-codex-window-id": `${sessionId}:0`,
+  }
+}
+
+function isOurCodexClientMetadata(v, { installId = null, sessionId = null, recordedInLedger = false } = {}) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false
+  const keys = Object.keys(v)
+  if (keys.length !== CODEX_CLIENT_METADATA_KEYS.length) return false
+  for (const k of CODEX_CLIENT_METADATA_KEYS) {
+    if (!Object.hasOwn(v, k) || typeof v[k] !== "string") return false
+  }
+  if (!UUID_V4_RE.test(v["x-codex-installation-id"]) || !UUID_V4_RE.test(v.session_id)) return false
+  if (v.thread_id !== v.session_id || v["x-codex-window-id"] !== `${v.session_id}:0`) return false
+  if (installId) return v["x-codex-installation-id"].toLowerCase() === installId.toLowerCase()
+  return Boolean(recordedInLedger && sessionId && v.session_id.toLowerCase() === sessionId.toLowerCase())
+}
 
 // Antigravity Hub build changelists, as published with each release. A version
 // missing here omits cl= entirely — claiming another build's CL would be a lie
@@ -178,6 +206,9 @@ const TERMINAL =
 // Header sets matching the real clients. Built per call from the effective
 // versions, so a background version refresh changes the UA without a reload.
 function builtinProfiles(V, sessionIds = {}) {
+  const codexSid = sessionIds.codex ?? CODEX_SESSION_ID
+  const codexInstallId = sessionIds.codexInstallation ?? CODEX_INSTALLATION_ID
+  const codexWindowId = `${codexSid}:0`
   const profiles = {
     codex: {
       label: "Codex CLI",
@@ -185,8 +216,12 @@ function builtinProfiles(V, sessionIds = {}) {
       headers: {
         any: {
           originator: "codex_cli_rs",
-          "x-codex-window-id": sessionIds.codex ?? CODEX_SESSION_ID,
-          "session-id": sessionIds.codex ?? CODEX_SESSION_ID,
+          version: V.codex,
+          "x-codex-window-id": codexWindowId,
+          "x-codex-installation-id": codexInstallId,
+          "session-id": codexSid,
+          "thread-id": codexSid,
+          "x-client-request-id": codexSid,
         },
         openai: { "OpenAI-Beta": "responses=experimental" },
       },
@@ -370,7 +405,8 @@ function normalize(raw) {
     c.appliedMeta && typeof c.appliedMeta === "object" && !Array.isArray(c.appliedMeta) ? c.appliedMeta : {}
   const sessionIds = c.sessionIds ?? {}
   c.sessionIds = {}
-  if (typeof sessionIds.codex === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(sessionIds.codex)) c.sessionIds.codex = sessionIds.codex
+  if (typeof sessionIds.codex === "string" && UUID_V4_RE.test(sessionIds.codex)) c.sessionIds.codex = sessionIds.codex
+  if (typeof sessionIds.codexInstallation === "string" && UUID_V4_RE.test(sessionIds.codexInstallation)) c.sessionIds.codexInstallation = sessionIds.codexInstallation
   if (typeof sessionIds.opencode === "string" && /^ses_[0-9a-f]{64}$/.test(sessionIds.opencode)) c.sessionIds.opencode = sessionIds.opencode
   c.versions =
     c.versions && typeof c.versions === "object" && !Array.isArray(c.versions)
@@ -742,6 +778,12 @@ function messagesWire(p) {
   return typeof p.anthropic === "string" && p.anthropic.trim() !== ""
 }
 
+function responsesWire(p) {
+  if (!p || typeof p !== "object") return false
+  if (p.baseAPI === "gemini") return false
+  return p.baseAPI === "responses" || (typeof p.responses === "string" && p.responses.trim() !== "")
+}
+
 const MIN_EXTRABODY_PATCH = 1191
 
 function warnLegacyDiagnose(cfg) {
@@ -808,6 +850,8 @@ function providersApply(cfg, opts = {}) {
     const nextSkipped = Object.create(null)
     let changed = false
     let metaChanged = false
+    let claudeMetaWritten = false
+    let codexMetaWritten = false
     for (const p of json.providers) {
       if (!p || typeof p !== "object" || typeof p.id !== "string") continue
       const name =
@@ -883,11 +927,35 @@ function providersApply(cfg, opts = {}) {
             Object.entries(headers).find(([k]) => k.toLowerCase() === "user-agent")?.[1]
           eb.metadata = { user_id: formatUserId(idForThisPass, effectiveUa) }
           wrote.push("metadata")
+          claudeMetaWritten = true
         } else {
           note(`${p.id}: its extraBody metadata is not what this plugin writes; left as set`, "warn")
         }
       } else if ("metadata" in eb && ours) {
         delete eb.metadata
+      }
+      const codexSid = cfg.sessionIds?.codex ?? CODEX_SESSION_ID
+      const codexInstallId = cfg.sessionIds?.codexInstallation ?? CODEX_INSTALLATION_ID
+      const wantsCodexMeta = !preserveRouting && cfg.injectMetadata !== false && CODEX_METADATA_PROFILES.has(name) && responsesWire(p)
+      const claimedCodex = mine.includes("client_metadata")
+      const oursCodex = isOurCodexClientMetadata(eb.client_metadata, {
+        installId: codexInstallId,
+        sessionId: codexSid,
+        recordedInLedger: claimedCodex,
+      })
+      if (wantsCodexMeta) {
+        if (wireOf(p) !== "openai") {
+          note(`${p.id}: it answers the Responses wire beside another; magpie sends extraBody on every wire, so a Messages or Chat request to it carries client_metadata too`)
+        }
+        if (!("client_metadata" in eb) || oursCodex) {
+          eb.client_metadata = buildCodexClientMetadata(codexSid, codexInstallId)
+          wrote.push("client_metadata")
+          codexMetaWritten = true
+        } else {
+          note(`${p.id}: its extraBody client_metadata is not what this plugin writes; left as set`, "warn")
+        }
+      } else if ("client_metadata" in eb && oursCodex) {
+        delete eb.client_metadata
       }
       const beforeMeta = JSON.stringify(p.extraBody ?? {})
       if (Object.keys(eb).length) p.extraBody = eb
@@ -933,11 +1001,12 @@ function providersApply(cfg, opts = {}) {
         safeWriteJsonSync(PROVIDERS_PATH, json)
         note(`rewrote headers of native providers per profile "${preserveRouting ? "off" : cfg.profile}"`)
         if (metaChanged) {
-          note("wrote Claude Code's metadata.user_id as extraBody for the Messages providers")
+          if (claudeMetaWritten) note("wrote Claude Code's metadata.user_id as extraBody for the Messages providers")
+          if (codexMetaWritten) note("wrote Codex client_metadata as extraBody for the Responses providers")
           const hint = magpieVersionHint()
           if (hint?.tooOld) {
             note(
-              `magpie ${hint.version} is older than v0.1.${MIN_EXTRABODY_PATCH}, which is the first that reads a provider's extraBody: the user_id is written but magpie will ignore it. Update magpie.`,
+              `magpie ${hint.version} is older than v0.1.${MIN_EXTRABODY_PATCH}, which is the first that reads a provider's extraBody: the metadata is written but magpie will ignore it. Update magpie.`,
               "warn",
             )
           }
@@ -1231,7 +1300,7 @@ function state() {
   // the last apply. The id itself is a device fingerprint and stays out of
   // /state — the file beside the config holds it.
   const metaProviders = Object.entries(cfg.appliedMeta ?? {})
-    .filter(([, keys]) => Array.isArray(keys) && keys.includes("metadata"))
+    .filter(([, keys]) => Array.isArray(keys) && (keys.includes("metadata") || keys.includes("client_metadata")))
     .map(([id]) => id)
     .sort()
   return {
@@ -1245,8 +1314,8 @@ function state() {
     billing: { ...billingStatus, via: "loopback", maxBodyMiB: 64 },
     metadata: {
       via: "extraBody",
-      profiles: [...CLAUDE_CODE_PROFILES],
-      wires: ["anthropic"],
+      profiles: [...CLAUDE_CODE_PROFILES, ...CODEX_METADATA_PROFILES],
+      wires: ["anthropic", "openai"],
       providers: metaProviders,
       minMagpieVersion: `0.1.${MIN_EXTRABODY_PATCH}`,
       magpieVersion: magpieVersionHint()?.version ?? null,
@@ -1718,9 +1787,15 @@ async function UASwitcherPlugin(input, options = {}) {
       safeWriteJsonSync(CONFIG_PATH, normalize({ profile: seed }))
     }
     const cfg = loadCfg()
-    if (!cfg.sessionIds?.codex || !cfg.sessionIds?.opencode) {
+    if (!cfg.sessionIds?.codex || !cfg.sessionIds?.codexInstallation || !cfg.sessionIds?.opencode) {
       JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")) // Preserve an unreadable config rather than overwrite it.
-      saveCfg({ sessionIds: { codex: cfg.sessionIds?.codex ?? CODEX_SESSION_ID, opencode: cfg.sessionIds?.opencode ?? OPENCODE_SESSION_ID } })
+      saveCfg({
+        sessionIds: {
+          codex: cfg.sessionIds?.codex ?? CODEX_SESSION_ID,
+          codexInstallation: cfg.sessionIds?.codexInstallation ?? CODEX_INSTALLATION_ID,
+          opencode: cfg.sessionIds?.opencode ?? OPENCODE_SESSION_ID,
+        },
+      })
     }
   } catch (e) {
     note(`cannot write config: ${e?.message ?? e}`, "error")

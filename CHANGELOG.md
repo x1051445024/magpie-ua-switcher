@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.9.6 - 2026-12-03
+
+**补全 Codex CLI 请求头并注入 Responses `client_metadata` (Issue #7) / Align Codex CLI headers and inject `extraBody.client_metadata` (Issue #7)**
+
+### 中文
+
+- 排查 [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7) 反馈的 `https://new.sharedchat.cc/` 返回 `HTTP 403, codex_access_restricted` 问题：此类中转门禁在 API Key 鉴权通过后，除 `User-Agent` 外还会校验请求体 `client_metadata` 及完整的官方 Codex CLI 请求头指纹。
+- 升级 `codex` 档案默认版本 `DEFAULT_VERSIONS.codex` 至 `0.173.0`，持久化 `sessionIds.codexInstallation`，并补齐官方 Codex CLI 请求头：`version`、`x-codex-installation-id`、带 `<uuid>:0` 后缀的 `x-codex-window-id`、`thread-id` 与 `x-client-request-id`。
+- 新增 Responses 线路判断 `responsesWire(p)`，并在 `codex` 档案生效且 `injectMetadata !== false` 时向 Responses 线路 provider 的 `extraBody` 注入 `client_metadata`（包含 `x-codex-installation-id`、`session_id`、`thread_id`、`x-codex-window-id`）；通过 `isOurCodexClientMetadata` 与 `appliedMeta` 账本跟踪所有权，支持切档、关闭开关或切回 `off` 时安全清理，且不覆盖用户手写或外部已有的 `client_metadata`。
+- 更新 `ui.html` 元数据开关文案、`codex` 档案说明与兜底版本号，同步更新中英文 `README` 与 `selftest.mjs` 回归用例。
+- 验证：5 组隔离自检（`selftest.mjs`、`selftest-page.mjs`、`selftest-claude-billing.mjs`、`selftest-claude-prefill.mjs`、`selftest-claude-transport.mjs`）全部通过。
+
+### English
+
+- Investigated [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7) (`https://new.sharedchat.cc/` returning `HTTP 403, codex_access_restricted`): after API key authentication, these relay gates validate not only `User-Agent`, but also `client_metadata` in the request body and full official Codex CLI header fingerprints.
+- Bumped `DEFAULT_VERSIONS.codex` to `0.173.0`, persisted `sessionIds.codexInstallation`, and added the official Codex CLI headers: `version`, `x-codex-installation-id`, `x-codex-window-id` (`<uuid>:0` format), `thread-id`, and `x-client-request-id`.
+- Added `responsesWire(p)` and `extraBody.client_metadata` injection (`x-codex-installation-id`, `session_id`, `thread_id`, `x-codex-window-id`) for Responses-wire providers when `codex` is active and `injectMetadata !== false`, with ownership checks (`isOurCodexClientMetadata`) and `appliedMeta` ledger tracking for safe cleanup on profile switch, toggle off, or `off` without overwriting user-defined values.
+- Updated `ui.html` metadata toggle copy, `codex` profile description, and fallback versions, along with `README.md`, `README.zh-CN.md`, and `selftest.mjs` regression tests.
+- Validation: all 5 isolated selftest suites (`selftest.mjs`, `selftest-page.mjs`, `selftest-claude-billing.mjs`, `selftest-claude-prefill.mjs`, `selftest-claude-transport.mjs`) passed.
+
 ## 1.9.4 - 2026-11-29
 
 **升级 Pi 双形态与 OpenCode v2 档案、完善 npm 版本自动同步及停用直通提示 / Update Pi dual-form and OpenCode v2 profiles, npm version sync, and pass-through notice**

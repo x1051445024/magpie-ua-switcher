@@ -668,9 +668,9 @@
           <span style="margin-left:14px;color:var(--text-muted);font-size:0.9em">providers.json:</span> <code id="prov-path" class="mono" style="color:var(--text)">(自动探测)</code>
         </div>
         <div class="meta-toggles">
-          <label class="switch-label" title="针对 Claude Code 与 pi 档案自动向 Anthropic 请求体注入持久化 metadata.user_id">
+          <label class="switch-label" title="针对 Claude Code 与 pi 档案自动向 Anthropic 请求体注入持久化 metadata.user_id，以及为 Codex 档案向 Responses 请求体注入 client_metadata">
             <input type="checkbox" id="sw-metadata" class="switch-input" checked>
-            <span>自动注入 Claude Code <code class="mono">metadata.user_id</code></span>
+            <span>自动注入身份元数据（<code class="mono">metadata.user_id</code> / <code class="mono">client_metadata</code>）</span>
           </label>
           <label class="switch-label" title="为 Claude Code / pi 档案的原生 Anthropic 地址启用本地转发，补齐独立 billing block；沿用全局、单供应商覆盖与排除规则">
             <input type="checkbox" id="sw-billing" class="switch-input">
@@ -855,7 +855,7 @@
       "codex": {
         icon: ICONS["codex"],
         wire: "OpenAI Rust",
-        desc: "模拟官方 Rust 版 Codex CLI，携带 originator: codex_cli_rs 与实验性 Responses 头"
+        desc: "模拟官方 Rust 版 Codex CLI，携带 originator / version / 会话指纹头与 Responses client_metadata"
       },
       "pi": {
         icon: ICONS["pi"],
@@ -930,7 +930,7 @@
         fetchedAt: Date.now() - 3600000,
         values: {
           "claude-code": { inUse: "2.1.310", source: "builtin", npm: "@anthropic-ai/claude-code", npmLatest: "2.1.310" },
-          "codex": { inUse: "0.164.0", source: "builtin", npm: "@openai/codex", npmLatest: "0.164.0" },
+          "codex": { inUse: "0.173.0", source: "builtin", npm: "@openai/codex", npmLatest: "0.173.0" },
           "pi": { inUse: "1.7.0", source: "builtin", npm: "@earendil-works/pi-ai", npmLatest: "1.7.0" },
           "piClaude": { inUse: "2.1.322", source: "builtin", npm: "@earendil-works/pi-ai#anthropic-messages.js", npmLatest: "2.1.322" },
           "opencode": { inUse: "2.4.2", source: "builtin", npm: "@opencode/cli", npmLatest: "2.4.2" },
@@ -943,7 +943,7 @@
       resolvedProfiles: {
         "off": { ua: "Magpie default upstream headers (no rewrite)" },
         "claude-code": { ua: "claude-cli/2.1.310 (external, cli)" },
-        "codex": { ua: "codex_cli_rs/0.164.0 (Windows NT 10.0; Win64; x64) responses=experimental" },
+        "codex": { ua: "codex_cli_rs/0.173.0 (Windows NT 10.0; Win64; x64) responses=experimental" },
         "pi": { ua: "claude-cli/2.1.322 (Anthropic) | pi/1.7.0 (win32; node/v22.14.0; x64) (OpenAI)" },
         "zcode": { ua: "ZCode/3.16.3 ai-sdk/anthropic/3.0.81 (Windows; AMD64)" },
         "opencode": { ua: "opencode/latest/2.4.2/cli" },
@@ -1021,7 +1021,7 @@
       }
       const v = (k, def) => (verMap[k] && verMap[k].inUse) || def;
       if (id === "claude-code") return `claude-cli/${v("claude-code", "2.1.310")} (external, cli)`;
-      if (id === "codex") return `codex_cli_rs/${v("codex", "0.164.0")} (...)`;
+      if (id === "codex") return `codex_cli_rs/${v("codex", "0.173.0")} (...)`;
       if (id === "pi") return `claude-cli/${v("piClaude", "2.1.322")} (Anthropic) | pi/${v("pi", "1.7.0")} (...) (OpenAI)`;
       if (id === "zcode") return `ZCode/${v("zcode", "3.16.3")} ai-sdk/anthropic/${v("aiSdk", "3.0.81")}`;
       if (id === "opencode") return `opencode/latest/${v("opencode", "2.4.2")}/cli`;
@@ -1549,7 +1549,7 @@
           body: JSON.stringify({ injectMetadata: val })
         });
         if (!r.ok) throw new Error((await r.json()).error || "保存失败");
-        toast("metadata.user_id 自动注入已" + (val ? "开启" : "关闭"));
+        toast("身份元数据自动注入已" + (val ? "开启" : "关闭"));
         load(true);
       } catch (err) {
         e.target.checked = !val;

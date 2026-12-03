@@ -11,7 +11,7 @@ magpie 有两条上游请求路径，本插件各覆盖一条：
 1. **原生 provider**（`providers.json` 里的 API-key 条目，如中转站，由 magpie 的 Go 侧直接发请求）：切换档案时，插件把解析出的头写进对应条目的 `headers` 字段。模型级请求头以及 `passHeaders` 明确选中的客户端请求头可能优先。头名称按大小写不敏感匹配。切回 `off` 时立即恢复覆盖前的值（前提是当前值仍与插件写入值一致，后续手工修改会保留）；插件退出/停用时的自动还原属于尽力而为（若进程超时被强杀或崩溃，exit 钩子不会执行，需切回 `off` 或手工清理）。
 2. **插件宿主路径的 provider**（由其他插件声明，如 `kiro`、`cursor`、`opencode-go`、`opencode-zcode-auth`）：默认不跟随全局档案，仅在 `providerOverrides` 中显式指定该供应商时通过 `chat.headers` 钩子逐请求生效。
 
-第三个字段：当生效档案是 `claude-code`（或 pi 的 anthropic 形态）时，插件把 Claude Code 的 `metadata.user_id` 写进 **Messages 线路 provider 的 `extraBody`**，由 magpie 自己在请求发出前合进请求体。从 1.8.8 起，编码跟随实际生效的 User-Agent：`claude-cli/2.1.78` 及以上使用含 `device_id`、`account_uuid`、`session_id` 的 JSON 字符串；旧版本保留 `user_..._account_..._session_...` 字符串。版本钉死和按 provider 覆盖切换格式时保留同一组身份字段。设备和账号基底持久化在配置同目录，会话 UUID 在宿主重启或四小时窗口后轮换。客户端自带的 metadata 和手工配置的身份会保留。可在网页「Provider 设置」里关闭注入（配置项 `injectMetadata`）。
+第三个字段：当生效档案是 `claude-code`（或 pi 的 anthropic 形态）时，插件把 Claude Code 的 `metadata.user_id` 写进 **Messages 线路 provider 的 `extraBody`**；当生效档案是 `codex` 时，插件把 Codex CLI 的 `client_metadata`（`x-codex-installation-id`、`session_id`、`thread_id`、`x-codex-window-id`）写进 **Responses 线路 provider 的 `extraBody`**，由 magpie 自己在请求发出前合进请求体。从 1.8.8 起，Claude Code 的 `user_id` 编码跟随实际生效的 User-Agent：`claude-cli/2.1.78` 及以上使用含 `device_id`、`account_uuid`、`session_id` 的 JSON 字符串；旧版本保留 `user_..._account_..._session_...` 字符串。版本钉死和按 provider 覆盖切换格式时保留同一组身份字段。设备和账号基底持久化在配置同目录，会话 UUID 在宿主重启或四小时窗口后轮换。客户端自带的 metadata 和手工配置的身份会保留。可在网页「Provider 设置」里关闭注入（配置项 `injectMetadata`）。
 
 ### Claude Code billing block（1.9.0）
 
@@ -90,7 +90,7 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 
 | id | User-Agent | 伴随头 |
 |---|---|---|
-| `codex` | `codex_cli_rs/0.164.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`、会话指纹 `x-codex-window-id`/`session-id`（UUID，满足 Sub2API `codex_cli_only` 引擎指纹硬门）；responses 协议另带 `OpenAI-Beta: responses=experimental` |
+| `codex` | `codex_cli_rs/0.173.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`、`version`、`x-codex-installation-id`、`x-codex-window-id`（`<uuid>:0`）、`session-id`、`thread-id`、`x-client-request-id`；responses 协议另带 `OpenAI-Beta: responses=experimental` 与 `extraBody.client_metadata` |
 | `claude-code` | `claude-cli/2.1.310 (external, cli)` | `X-App: cli`；anthropic 协议另带 `anthropic-version`、`anthropic-beta: claude-code-20250219,…`、`X-Stainless-*` 全套 |
 | `pi` | anthropic 端点 `claude-cli/2.1.322`；responses/默认端点 `pi/1.7.0 (win32; node/v22.14.0; x64)` | 与真实 `@earendil-works/pi-ai` 行为一致，按协议自动切换（`piClaude` 自动同步自 `anthropic-messages.js`） |
 | `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`、`X-ZCode-*` 等 |
@@ -125,11 +125,11 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 - `selfcheck`：自检模式，见下。
 - `autoVersions` / `updateEveryHours` / `registry`：npm 版本自动更新的开关、查询间隔（小时）、额外的首选 registry。
 - `versions`：手动钉版本，如 `{"codex": "0.170.0"}`，优先级最高。
-- `injectMetadata`：默认 true。为 Claude Code 身份档案的 Messages provider 写 `metadata.user_id`（providers.json 的 `extraBody`）；关掉即把插件写过的那份撤掉，不碰其它。
+- `injectMetadata`：默认 true。为 Claude Code 档案的 Messages provider 写 `metadata.user_id`，以及为 Codex 档案的 Responses provider 写 `client_metadata`（providers.json 的 `extraBody`）；关掉即把插件写过的那份撤掉，不碰其它。
 - `claudeBilling`：默认 false。为支持的原生 Claude Messages 供应商开启最终请求的本机转发；网页显示生效供应商和不支持的网络设置。
 - `profiles`：自定义档案，合并覆盖同名内置。单形态 `{ "label", "ua", "headers": {"any","anthropic","openai"} }`；双形态 `forms: { anthropic, openai, default }`。
 - `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling`：插件内部记账，保存 providers.json 的原始/写入请求头、metadata 和转发地址；勿手工编辑，也勿在保留新版供应商配置时回写旧版记账数据。
-- `sessionIds`：内部 Codex 和 opencode 会话标识，持久化后宿主重载不会重新生成请求头并触发反复重载。
+- `sessionIds`：内部 Codex（`codex`、`codexInstallation`）和 opencode（`opencode`）会话/安装标识，持久化后宿主重载不会重新生成请求头或元数据并触发反复重载。
 
 ### 网络访问说明
 

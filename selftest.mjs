@@ -89,11 +89,17 @@ await setOverrides({ any: "codex", constructor: "codex" })
 
 // codex × protocols
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const CODEX_WINDOW_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:0$/i
 let h = await apply("any", "@ai-sdk/anthropic")
-eq("codex ua shape", /^codex_cli_rs\/0\.164\.0 \(.+; .+\) /.test(h["User-Agent"] ?? ""), true)
+eq("codex ua shape", /^codex_cli_rs\/0\.173\.0 \(.+; .+\) /.test(h["User-Agent"] ?? ""), true)
 eq("codex originator", h["originator"], "codex_cli_rs")
-eq("codex x-codex-window-id shape", UUID_RE.test(h["x-codex-window-id"] ?? ""), true)
+eq("codex version header", h["version"], "0.173.0")
+eq("codex x-codex-window-id shape", CODEX_WINDOW_RE.test(h["x-codex-window-id"] ?? ""), true)
 eq("codex session-id shape", UUID_RE.test(h["session-id"] ?? ""), true)
+eq("codex thread-id matches session-id", h["thread-id"], h["session-id"])
+eq("codex x-client-request-id matches session-id", h["x-client-request-id"], h["session-id"])
+eq("codex x-codex-window-id matches session-id:0", h["x-codex-window-id"], `${h["session-id"]}:0`)
+eq("codex x-codex-installation-id shape", UUID_RE.test(h["x-codex-installation-id"] ?? ""), true)
 eq("codex anthropic has no OpenAI-Beta", "OpenAI-Beta" in h, false)
 h = await apply("any", "@ai-sdk/openai-responses")
 eq("codex openai OpenAI-Beta", h["OpenAI-Beta"], "responses=experimental")
@@ -169,6 +175,7 @@ cfgV.versions = { codex: "9.9.9" }
 fs.writeFileSync(cfgPath, JSON.stringify(cfgV))
 h = await apply("any", "@ai-sdk/anthropic")
 eq("pinned codex version wins", String(h["User-Agent"]).startsWith("codex_cli_rs/9.9.9 ("), true)
+eq("pinned codex version header wins", h["version"], "9.9.9")
 let vs = await (await fetch(base + "/versions")).json()
 eq("versions endpoint inUse", vs.values.codex.inUse, "9.9.9")
 eq("versions endpoint source", vs.values.codex.source, "pinned")
@@ -183,7 +190,8 @@ const cfgUnpinned = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 delete cfgUnpinned.versions
 fs.writeFileSync(cfgPath, JSON.stringify(cfgUnpinned))
 h = await apply("any", "@ai-sdk/anthropic")
-eq("unpinned falls back to builtin", String(h["User-Agent"]).startsWith("codex_cli_rs/0.164.0 ("), true)
+eq("unpinned falls back to builtin", String(h["User-Agent"]).startsWith("codex_cli_rs/0.173.0 ("), true)
+eq("unpinned version header falls back to builtin", h["version"], "0.173.0")
 vs = await (await fetch(base + "/versions")).json()
 eq("fallback source is builtin", vs.values.codex.source, "builtin")
 
@@ -209,10 +217,16 @@ eq("plugins.json contents untouched", fs.readFileSync(pluginListPath, "utf8"), p
 let ps = Object.fromEntries(prov().map((p) => [p.id, p]))
 if (process.platform !== "win32") eq("native rewrite keeps providers.json 0600", (fs.statSync(provPath).mode & 0o777).toString(8), "600")
 eq("native rewrite leaves no temp file", fs.existsSync(provPath + ".ua-switcher.tmp"), false)
-eq("native responses UA", String(ps["p-responses"].headers["User-Agent"]).startsWith("codex_cli_rs/0.164.0 ("), true)
-eq("native responses originator+beta", [ps["p-responses"].headers["originator"], ps["p-responses"].headers["OpenAI-Beta"]], ["codex_cli_rs", "responses=experimental"])
-eq("native responses x-codex-window-id", UUID_RE.test(ps["p-responses"].headers["x-codex-window-id"] ?? ""), true)
+eq("native responses UA", String(ps["p-responses"].headers["User-Agent"]).startsWith("codex_cli_rs/0.173.0 ("), true)
+eq("native responses originator+beta+version", [ps["p-responses"].headers["originator"], ps["p-responses"].headers["OpenAI-Beta"], ps["p-responses"].headers["version"]], ["codex_cli_rs", "responses=experimental", "0.173.0"])
+eq("native responses x-codex-window-id", CODEX_WINDOW_RE.test(ps["p-responses"].headers["x-codex-window-id"] ?? ""), true)
 eq("native responses session-id", UUID_RE.test(ps["p-responses"].headers["session-id"] ?? ""), true)
+eq("native responses thread+request+install ids", [
+  ps["p-responses"].headers["thread-id"] === ps["p-responses"].headers["session-id"],
+  ps["p-responses"].headers["x-client-request-id"] === ps["p-responses"].headers["session-id"],
+  ps["p-responses"].headers["x-codex-window-id"] === `${ps["p-responses"].headers["session-id"]}:0`,
+  UUID_RE.test(ps["p-responses"].headers["x-codex-installation-id"] ?? ""),
+], [true, true, true, true])
 eq("native keeps user's own header", ps["p-responses"].headers["X-Keep"], "mine")
 eq("native anthropic no OpenAI-Beta", "OpenAI-Beta" in (ps["p-anthropic"].headers ?? {}), false)
 eq("native anthropic UA", ps["p-anthropic"].headers["User-Agent"].startsWith("codex_cli_rs/"), true)
@@ -839,6 +853,86 @@ try {
 }
 eq("unknown UA does not invent a modern client version", ids.formatUserId(legacyIdentity, "custom/3.0.0"), legacyIdentity)
 eq("an incomplete Claude version keeps legacy encoding", ids.formatUserId(legacyIdentity, "claude-cli/2.1"), legacyIdentity)
+
+// --- Codex extraBody.client_metadata (Issue #7) ---
+const codexMetaOf = (id) => providerOf(id)?.extraBody?.client_metadata ?? null
+await setProfile("codex")
+const codexRespHdrs = providerOf("p-responses")?.headers ?? {}
+const codexMeta = codexMetaOf("p-responses")
+eq("codex writes client_metadata on responses wire", codexMeta, {
+  "x-codex-installation-id": codexRespHdrs["x-codex-installation-id"],
+  session_id: codexRespHdrs["session-id"],
+  thread_id: codexRespHdrs["thread-id"],
+  "x-codex-window-id": codexRespHdrs["x-codex-window-id"],
+})
+eq("codex writes no client_metadata on anthropic wire", codexMetaOf("p-anthropic"), null)
+eq("codex writes no client_metadata on excluded provider", codexMetaOf("zcode"), null)
+const stCodexMeta = (await (await fetch(`${base}/state`)).json()).metadata
+eq("state metadata.providers names responses provider for codex", stCodexMeta.providers, ["p-responses"])
+eq("state metadata hides codex installation id", JSON.stringify(stCodexMeta).includes(codexRespHdrs["x-codex-installation-id"]), false)
+eq("state metadata lists codex profile and openai wire", [stCodexMeta.profiles.includes("codex"), stCodexMeta.wires.includes("openai")], [true, true])
+
+await postCfg({ injectMetadata: false })
+eq("injectMetadata=false removes codex client_metadata", providerOf("p-responses")?.extraBody ?? null, null)
+eq("injectMetadata=false keeps codex headers", providerOf("p-responses")?.headers?.originator, "codex_cli_rs")
+await postCfg({ injectMetadata: true })
+eq("injectMetadata=true restores codex client_metadata", codexMetaOf("p-responses")?.["x-codex-installation-id"], codexRespHdrs["x-codex-installation-id"])
+
+await setProfile("claude-code")
+eq("switching to claude-code removes codex client_metadata", providerOf("p-responses")?.extraBody ?? null, null)
+eq("and drops p-responses from appliedMeta", cfgDoc().appliedMeta?.["p-responses"] ?? null, null)
+
+await setProfile("codex")
+await setProfile("off")
+eq("off removes codex client_metadata", providerOf("p-responses")?.extraBody ?? null, null)
+
+const foreignCodexMeta = {
+  "x-codex-installation-id": "11111111-1111-4111-8111-111111111111",
+  session_id: "22222222-2222-4222-8222-222222222222",
+  thread_id: "22222222-2222-4222-8222-222222222222",
+  "x-codex-window-id": "22222222-2222-4222-8222-222222222222:0",
+}
+writeProviders((ps) => {
+  ps.find((p) => p.id === "p-responses").extraBody = { client_metadata: foreignCodexMeta, keep: 1 }
+})
+await setProfile("codex")
+eq("foreign codex client_metadata is not overwritten", codexMetaOf("p-responses"), foreignCodexMeta)
+eq("foreign codex client_metadata is not claimed", cfgDoc().appliedMeta?.["p-responses"] ?? null, null)
+await setProfile("off")
+eq("foreign codex client_metadata survives off", providerOf("p-responses")?.extraBody, { client_metadata: foreignCodexMeta, keep: 1 })
+
+const customExtraKeyCodexMeta = { ...codexMeta, team: "manual" }
+writeProviders((ps) => {
+  ps.find((p) => p.id === "p-responses").extraBody = { client_metadata: customExtraKeyCodexMeta }
+})
+await setProfile("codex")
+eq("hand-extended codex client_metadata is not overwritten", codexMetaOf("p-responses"), customExtraKeyCodexMeta)
+await setProfile("off")
+eq("hand-extended codex client_metadata survives off", codexMetaOf("p-responses"), customExtraKeyCodexMeta)
+
+writeProviders((ps) => {
+  ps.find((p) => p.id === "p-responses").extraBody = { client_metadata: codexMeta }
+})
+const codexNoLedger = cfgDoc()
+delete codexNoLedger.appliedMeta
+fs.writeFileSync(cfgPath, JSON.stringify(codexNoLedger))
+await setProfile("off")
+eq("our codex client_metadata is removed even without ledger", providerOf("p-responses")?.extraBody ?? null, null)
+
+writeProviders((ps) => {
+  const pa = ps.find((p) => p.id === "p-anthropic")
+  pa.baseAPI = "anthropic"
+  pa.responses = "https://relay.example/v1"
+})
+await setProfile("codex")
+eq("mixed provider with responses URL receives codex client_metadata", codexMetaOf("p-anthropic"), codexMeta)
+await setProfile("off")
+eq("off cleans mixed provider codex client_metadata", providerOf("p-anthropic")?.extraBody ?? null, null)
+writeProviders((ps) => {
+  const pa = ps.find((p) => p.id === "p-anthropic")
+  delete pa.baseAPI
+  delete pa.responses
+})
 
 // --- gateway middleware (schema.middleware.mjs): top-level union cleanup ---
 const { onRequest: schemaHook } = await import("./schema.middleware.mjs")
