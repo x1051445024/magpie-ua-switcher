@@ -12,8 +12,30 @@ const PROTECTED_ROUTE_HEADERS = new Set([...HOP_HEADERS, "authorization", "x-api
 export function validBillingTarget(value) {
   try {
     const u = new URL(value)
-    return ["http:", "https:"].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash && !u.pathname.includes(BILLING_PREFIX)
+    return (
+      ["http:", "https:"].includes(u.protocol) &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash &&
+      !u.pathname.includes(BILLING_PREFIX) &&
+      !u.pathname.includes("/_ua_codex/")
+    )
   } catch { return false }
+}
+
+export function extractBillingToken(value) {
+  if (typeof value !== "string" || !value.trim()) return null
+  try {
+    const u = new URL(value.trim())
+    if (!["http:", "https:"].includes(u.protocol)) return null
+    const host = u.hostname.toLowerCase()
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") return null
+    const m = /^\/_ua_claude\/([0-9a-f]{48})(?:\/(?:v1(?:\/messages)?)?)?\/?$/i.exec(u.pathname)
+    return m ? m[1].toLowerCase() : null
+  } catch {
+    return null
+  }
 }
 
 export function billingUnavailable(provider, globalDirect) {
@@ -171,7 +193,7 @@ export function createBillingTransport() {
       if (request.headers.has("origin") || request.headers.has("sec-fetch-site")) return fail(403, "Browser requests are not accepted on this transport.")
       const match = /^\/_ua_claude\/([0-9a-f]{48})(\/.*)$/.exec(u.pathname)
       const r = match && routes.get(match[1])
-      if (!r || r.until < Date.now()) return fail(404, "Unknown Claude transport route.")
+      if (!r || r.until < Date.now()) return fail(404, "Unknown Claude transport route. Restore the provider's original Anthropic URL in Magpie if this persists.")
       const suffix = match[2]
       const allowed = request.method === "POST" && ["/v1/messages", "/v1/messages/count_tokens"].includes(suffix)
         || ["GET", "HEAD"].includes(request.method) && suffix === "/v1/models"

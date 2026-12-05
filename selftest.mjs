@@ -1071,6 +1071,48 @@ writeProviders((ps) => {
     eq("codexIdentity=false restores original responses URL", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex`)
     eq("codexIdentity=false clears appliedCodex ledger", cfgDoc().appliedCodex?.["sc-acc-2"] ?? null, null)
 
+    // Normalized loopback URL variant + stale write-back recovery via codexOrigins
+    await postCfg({ codexIdentity: true })
+    const activeCodexUrl = providerOf("sc-acc-2")?.responses ?? ""
+    const activeCodexTok = activeCodexUrl.split("/_ua_codex/")[1]
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = `http://localhost:9999/_ua_codex/${activeCodexTok}/v1/responses/`
+    })
+    await postCfg({ codexIdentity: true })
+    eq("normalized codex loopback variant heals back to active URL", providerOf("sc-acc-2")?.responses, activeCodexUrl)
+
+    await postCfg({ codexIdentity: false })
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = activeCodexUrl
+    })
+    await postCfg({ codexIdentity: false })
+    eq("stale codex write-back auto-restores original when codexIdentity=false", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex`)
+
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = `http://127.0.0.1:43210/_ua_codex/${activeCodexTok}/`
+    })
+    await postCfg({ codexIdentity: true })
+    eq("stale codex write-back heals when codexIdentity re-enabled", (providerOf("sc-acc-2")?.responses ?? "").includes("/_ua_codex/"), true)
+
+    // Manual external URL wins over appliedCodex and codexOrigins
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = `http://127.0.0.1:${upstreamMock.port}/codex-manual`
+    })
+    await postCfg({ codexIdentity: false })
+    eq("manual external responses URL wins over codexOrigins", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex-manual`)
+
+    // Orphaned unknown /_ua_codex/<48-hex> surfaces unavailable even when codexIdentity=false
+    const orphanCodexUrl = `http://127.0.0.1:3426/_ua_codex/${"b".repeat(48)}`
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = orphanCodexUrl
+    })
+    await postCfg({ codexIdentity: false })
+    const stOrphanCodex = await (await fetch(`${base}/state`)).json()
+    eq("orphaned codex loopback surfaces warning when codexIdentity=false", typeof stOrphanCodex.codex?.unavailable?.["sc-acc-2"], "string")
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").responses = `http://127.0.0.1:${upstreamMock.port}/codex`
+    })
+
     // Switching profile to off while codexIdentity=true also restores original responses URL
     await postCfg({ codexIdentity: true })
     eq("re-enabled codexIdentity rewrites URL again", (providerOf("sc-acc-2")?.responses ?? "").includes("/_ua_codex/"), true)

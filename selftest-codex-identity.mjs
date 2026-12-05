@@ -9,8 +9,10 @@ import {
   codexScopeForProvider,
   createCodexTransport,
   deriveCodexIds,
+  extractCodexToken,
   extractRequestCredential,
   isOurCodexClientMetadata,
+  validCodexTarget,
 } from "./codex-identity.mjs"
 
 let checks = 0
@@ -261,6 +263,13 @@ try {
   const down = await fetch(base + "/responses", { method: "POST", headers: codexHeaders({ authorization: "Bearer sk-acc-1" }), body: "{}" })
   check("dead upstream returns 502", down.status, 502)
   check("502 hides upstream port", (await down.text()).includes(String(upstream.port)), false)
+
+  // Token extraction and target validation helpers
+  const sampleTok = "a".repeat(48)
+  check("extractCodexToken parses bare route", extractCodexToken(`http://127.0.0.1:3426/_ua_codex/${sampleTok}`), sampleTok)
+  check("extractCodexToken parses localhost /v1/responses/", extractCodexToken(`http://localhost:9999/_ua_codex/${sampleTok.toUpperCase()}/v1/responses/`), sampleTok)
+  check("extractCodexToken rejects non-loopback host", extractCodexToken(`https://example.com/_ua_codex/${sampleTok}`), null)
+  check("validCodexTarget rejects /_ua_claude/ cross-wire URL", validCodexTarget(`http://127.0.0.1:3426/_ua_claude/${sampleTok}`), false)
 
   console.log(JSON.stringify({ checks, allPassed: true, liveConfigTouched: false }))
 } finally {

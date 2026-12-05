@@ -99,6 +99,20 @@ export function validCodexTarget(value) {
   }
 }
 
+export function extractCodexToken(value) {
+  if (typeof value !== "string" || !value.trim()) return null
+  try {
+    const u = new URL(value.trim())
+    if (!["http:", "https:"].includes(u.protocol)) return null
+    const host = u.hostname.toLowerCase()
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") return null
+    const m = /^\/_ua_codex\/([0-9a-f]{48})(?:\/(?:v1(?:\/responses)?|responses))?\/?$/i.exec(u.pathname)
+    return m ? m[1].toLowerCase() : null
+  } catch {
+    return null
+  }
+}
+
 function withoutHopHeaders(input) {
   const h = new Headers(input)
   for (const name of (h.get("connection") ?? "").split(",")) if (name.trim()) h.delete(name.trim())
@@ -153,7 +167,7 @@ export function createCodexTransport() {
       }
       const match = /^\/_ua_codex\/([0-9a-f]{48})(\/.*)$/.exec(u.pathname)
       const r = match && routes.get(match[1])
-      if (!r || r.until < Date.now()) return fail(404, "Unknown Codex transport route.")
+      if (!r || r.until < Date.now()) return fail(404, "Unknown Codex transport route. Restore the provider's original Responses URL in Magpie if this persists.")
       const rawSuffix = match[2]
       const allowed =
         (request.method === "POST" &&

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.9.8 - 2026-12-05
+
+**修复插件重载竞态与本地转发原地址恢复机制（Issue #8） / Fix reload restore race and loopback transport origin recovery (Issue #8)**
+
+### 中文
+
+- 排查 [issue #8](https://github.com/x1051445024/magpie-ua-switcher/issues/8) 反馈的「`404 · Unknown Claude transport route.` 与 `无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址`」问题：
+  - **修复退出/重载竞态**：`stop({ restore: true })` 先执行 `restoreNativeProvidersSync()` 完成 `providers.json` 与账本写回，再调用 `server.stop(true)` 释放端口，防止新旧插件实例交接窗口期覆盖彼此的写入并丢失原地址记录。
+  - **持久化原地址恢复映射（`billingOrigins` / `codexOrigins`）**：在插件配置中保留最近 64 条 `<token> -> { providerId, before }` 历史映射；即使 `appliedBilling` / `appliedCodex` 在切换、关闭或重载后已清空，只要 Magpie 后续将缓存的 `/_ua_claude/<token>` 或 `/_ua_codex/<token>` 写回 `providers.json`，插件仍能自动还原原始上游地址（若开关仍开启则自动重建转发路由，不再报 404）。
+  - **放宽本地回环地址所有权识别**：新增 `extractBillingToken` / `extractCodexToken`，允许匹配端口变更、结尾 `/`、`localhost`、`[::1]` 或 `/v1` 规范化后的同一 token 本地地址，同时保持按 token 严格匹配且不覆盖用户后续手动修改的真实上游地址。
+  - **孤立失效路由可见性与缓存精度**：当供应商仍残留未知 `/_ua_claude/<token>` 或 `/_ua_codex/<token>` 且功能开关处于关闭状态时，控制页状态表仍会给出明确的恢复提示；`loadCfg` 与 `billingWatch` 文件变化检测从纯 `mtimeMs` 升级为 `mtimeMs:size` 组合指纹，同时 `validBillingTarget` 补充拒绝误填的 `/_ua_codex/` 地址，404 报错文案补充手动恢复提示。
+- 验证：在 `selftest-claude-billing.mjs`（63 项）、`selftest-codex-identity.mjs`（63 项）与 `selftest.mjs` 中新增 Issue #8 回归用例，全部 6 组隔离自检均通过。
+
+### English
+
+- Investigated [issue #8](https://github.com/x1051445024/magpie-ua-switcher/issues/8) (`404 · Unknown Claude transport route.` paired with `无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址`):
+  - **Fix shutdown/reload race**: `stop({ restore: true })` now finishes `restoreNativeProvidersSync()` before calling `server.stop(true)`, holding the port lock until `providers.json` and `ua-switcher.json` are committed so an incoming host cannot race with restoration.
+  - **Persistent origin recovery maps (`billingOrigins` / `codexOrigins`)**: retain an LRU map of up to 64 `<token> -> { providerId, before }` entries so stale Magpie write-backs of `/_ua_claude/<token>` or `/_ua_codex/<token>` after disable/reload automatically heal back to the original upstream URL (or re-register an active route if enabled) without breaking manual external URL edits.
+  - **Tolerant token-based loopback matching**: added `extractBillingToken` and `extractCodexToken` to recognize normalized loopback URLs (trailing `/`, `/v1`, `localhost`, `::1`, or port changes) matching the active token.
+  - **Orphaned route visibility & stamp checks**: surface recovery warnings in the UI table for unrecoverable `/_ua_claude/` or `/_ua_codex/` URLs even when the transport toggle is off, reject `/_ua_codex/` in `validBillingTarget`, improve 404 recovery hints, and upgrade config/providers watch checks from `mtimeMs` to `${mtimeMs}:${size}`.
+- Validation: added Issue #8 regression cases to `selftest-claude-billing.mjs` (63 checks), `selftest-codex-identity.mjs` (63 checks), and `selftest.mjs`; all 6 isolated selftest suites passed.
+
 ## 1.9.7 - 2026-12-05
 
 **按供应商与 API Key 隔离 Codex 设备与会话身份（Issue #7 多账号 403 修复） / Per-provider and per-API-key Codex identity isolation (Issue #7 multi-account 403 fix)**

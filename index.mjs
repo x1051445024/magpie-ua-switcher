@@ -37,7 +37,7 @@ import {
   versionsPath,
 } from "./paths.mjs"
 import { CLAUDE_CODE_PROFILES, formatUserId, isOurMetadata, peekBaseId, resetUserIdMemo, userId } from "./userid.mjs"
-import { BILLING_BODY_LIMIT, BILLING_PREFIX, billingUnavailable, createBillingTransport, validBillingTarget } from "./claude-billing.mjs"
+import { BILLING_BODY_LIMIT, BILLING_PREFIX, billingUnavailable, createBillingTransport, extractBillingToken, validBillingTarget } from "./claude-billing.mjs"
 import {
   CODEX_BODY_LIMIT,
   CODEX_PREFIX,
@@ -46,6 +46,7 @@ import {
   codexScopeForProvider,
   createCodexTransport,
   deriveCodexIds,
+  extractCodexToken,
   isOurCodexClientMetadata,
   newCodexSessionId,
   validCodexTarget,
@@ -72,11 +73,11 @@ let CONFIG_PATH = configPath()
 let PROVIDERS_PATH = providersPath()
 let VERSIONS_PATH = versionsPath()
 
-let cache = { mtime: -1, cfg: null }
+let cache = { stamp: "", cfg: null }
 let versionsCache = { mtime: -1, data: null }
 let providersUiCache = { mtime: -1, list: null, error: null } // read-only once cached
-let lastAppliedMtime = -1
-let lastProvidersMtime = -1
+let lastAppliedStamp = ""
+let lastProvidersStamp = ""
 let lastBillingSettingsStamp = ""
 let skippedUserHeaders = Object.create(null)
 
@@ -88,12 +89,12 @@ function refreshPaths() {
     CONFIG_PATH = nextCfg
     PROVIDERS_PATH = nextProv
     VERSIONS_PATH = nextVer
-    cache = { mtime: -1, cfg: DEFAULTS }
+    cache = { stamp: "", cfg: DEFAULTS }
     versionsCache = { mtime: -1, data: null }
     providersUiCache = { mtime: -1, list: null, error: null }
     resetUserIdMemo() // the identity file moved with the config folder
-    lastAppliedMtime = -1
-    lastProvidersMtime = -1
+    lastAppliedStamp = ""
+    lastProvidersStamp = ""
     lastBillingSettingsStamp = ""
     billingTransport = createBillingTransport()
     billingStatus = { providers: [], unavailable: {} }
@@ -320,8 +321,10 @@ const DEFAULTS = {
   sessionIds: {},
   claudeBilling: false,
   appliedBilling: {},
+  billingOrigins: {},
   codexIdentity: false,
   appliedCodex: {},
+  codexOrigins: {},
   autoVersions: true,
   updateEveryHours: 24,
   registry: null, // extra npm registry tried first, e.g. https://registry.npmmirror.com
@@ -372,6 +375,45 @@ function safeWriteJsonSync(targetPath, dataObj, defaultMode = 0o600) {
   }
 }
 
+const MAX_ORIGINS = 64
+const ORIGIN_TOKEN_RE = /^[0-9a-f]{48}$/i
+
+function cleanOrigins(raw, validator) {
+  const out = Object.create(null)
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out
+  const entries = []
+  for (const [token, entry] of Object.entries(raw)) {
+    if (!ORIGIN_TOKEN_RE.test(token)) continue
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+    if (typeof entry.providerId !== "string" || !entry.providerId) continue
+    if (typeof entry.before !== "string" || !validator(entry.before)) continue
+    entries.push([token.toLowerCase(), { providerId: entry.providerId, before: entry.before }])
+  }
+  const kept = entries.length > MAX_ORIGINS ? entries.slice(-MAX_ORIGINS) : entries
+  for (const [k, v] of kept) out[k] = v
+  return out
+}
+
+function recordOrigin(map, token, providerId, before, validator) {
+  if (typeof token !== "string" || !ORIGIN_TOKEN_RE.test(token) || !providerId || typeof before !== "string" || !validator(before)) return
+  const key = token.toLowerCase()
+  delete map[key]
+  map[key] = { providerId, before }
+  const keys = Object.keys(map)
+  while (keys.length > MAX_ORIGINS) {
+    delete map[keys.shift()]
+  }
+}
+
+function fileStamp(p) {
+  try {
+    const st = fs.statSync(p)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return ""
+  }
+}
+
 function normalize(raw) {
   const c = { ...DEFAULTS, ...(raw && typeof raw === "object" ? raw : {}) }
   c.excludeProviders = Array.isArray(c.excludeProviders) ? c.excludeProviders.map(String) : [...DEFAULTS.excludeProviders]
@@ -404,8 +446,10 @@ function normalize(raw) {
   c.injectMetadata = c.injectMetadata !== false
   c.claudeBilling = c.claudeBilling === true
   c.appliedBilling = c.appliedBilling && typeof c.appliedBilling === "object" && !Array.isArray(c.appliedBilling) ? c.appliedBilling : {}
+  c.billingOrigins = cleanOrigins(c.billingOrigins, validBillingTarget)
   c.codexIdentity = c.codexIdentity === true
   c.appliedCodex = c.appliedCodex && typeof c.appliedCodex === "object" && !Array.isArray(c.appliedCodex) ? c.appliedCodex : {}
+  c.codexOrigins = cleanOrigins(c.codexOrigins, validCodexTarget)
   return c
 }
 
@@ -415,15 +459,16 @@ function loadCfg() {
   try {
     st = fs.statSync(CONFIG_PATH)
   } catch {
-    cache = { mtime: -1, cfg: DEFAULTS }
+    cache = { stamp: "", cfg: DEFAULTS }
     return cache.cfg
   }
-  if (st.mtimeMs === cache.mtime) return cache.cfg
+  const stamp = `${st.mtimeMs}:${st.size}`
+  if (stamp === cache.stamp) return cache.cfg
   try {
-    cache = { mtime: st.mtimeMs, cfg: normalize(JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"))) }
+    cache = { stamp, cfg: normalize(JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"))) }
   } catch (e) {
     // a broken file must not send garbage headers: act as off until fixed
-    cache = { mtime: st.mtimeMs, cfg: normalize({ profile: "off" }) }
+    cache = { stamp, cfg: normalize({ profile: "off" }) }
     note(`config unreadable (${e?.message ?? e}); acting as off`, "error")
   }
   return cache.cfg
@@ -432,7 +477,7 @@ function loadCfg() {
 function saveCfg(patch) {
   const next = normalize({ ...loadCfg(), ...patch })
   safeWriteJsonSync(CONFIG_PATH, next)
-  cache = { mtime: fs.statSync(CONFIG_PATH).mtimeMs, cfg: next }
+  cache = { stamp: fileStamp(CONFIG_PATH), cfg: next }
   return next
 }
 
@@ -819,7 +864,9 @@ function providersApply(cfg, opts = {}) {
     const appliedHeaders = Object.assign(Object.create(null), cfg.appliedHeaders)
     const appliedMeta = Object.assign(Object.create(null), cfg.appliedMeta)
     const appliedBilling = Object.assign(Object.create(null), cfg.appliedBilling)
+    const billingOrigins = Object.assign(Object.create(null), cfg.billingOrigins)
     const appliedCodex = Object.assign(Object.create(null), cfg.appliedCodex)
+    const codexOrigins = Object.assign(Object.create(null), cfg.codexOrigins)
     const ownsServer = server && typeof server === "object"
     if (ownsServer) {
       const present = new Set(json.providers.filter((p) => p && typeof p.id === "string").map((p) => p.id))
@@ -978,33 +1025,85 @@ function providersApply(cfg, opts = {}) {
 
       if (ownsServer || preserveRouting) {
         const record = appliedBilling[p.id]
-        const oursBilling = record && typeof record.value === "string" && p.anthropic === record.value && validBillingTarget(record.before)
-        const target = oursBilling ? record.before : p.anthropic
+        const currentBillingToken = extractBillingToken(p.anthropic)
+        const recordMatches =
+          Boolean(record && validBillingTarget(record.before)) &&
+          (p.anthropic === record.value ||
+            (currentBillingToken !== null && (typeof record.token !== "string" || currentBillingToken === record.token.toLowerCase())))
+        const originEntry =
+          !recordMatches && currentBillingToken && Object.hasOwn(billingOrigins, currentBillingToken)
+            ? billingOrigins[currentBillingToken]
+            : null
+        const recoveredBilling = Boolean(originEntry && originEntry.providerId === p.id && validBillingTarget(originEntry.before))
+        const oursBilling = recordMatches || recoveredBilling
+        const billingBefore = recordMatches ? record.before : recoveredBilling ? originEntry.before : null
+        const billingTokenHint = recordMatches
+          ? typeof record.token === "string"
+            ? record.token
+            : currentBillingToken ?? undefined
+          : recoveredBilling
+            ? currentBillingToken
+            : undefined
+        if (oursBilling) {
+          recordOrigin(billingOrigins, billingTokenHint, p.id, billingBefore, validBillingTarget)
+          if (currentBillingToken && currentBillingToken !== billingTokenHint) {
+            recordOrigin(billingOrigins, currentBillingToken, p.id, billingBefore, validBillingTarget)
+          }
+        }
+        const target = oursBilling ? billingBefore : p.anthropic
         const ua = Object.entries(headers).find(([k]) => k.toLowerCase() === "user-agent")?.[1] ?? ""
         const wanted = !preserveRouting && ownsServer && cfg.claudeBilling && CLAUDE_CODE_PROFILES.has(name) && /^claude-cli\/\d+\.\d+\.\d+(?=[\s+-]|$)/i.test(ua) && messagesWire(p) && typeof target === "string" && target.length > 0
         let reason = wanted ? billingUnavailable(p, globalDirect) : null
         if (wanted && !validBillingTarget(target)) reason = "无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址"
         if (wanted && !reason) {
           const anthropicForm = resolveForm(profiles[name], "anthropic")
-          const token = billingTransport.register(target, oursBilling ? record.token : undefined, anthropicForm?.headers ?? null)
+          const token = billingTransport.register(target, billingTokenHint, anthropicForm?.headers ?? null)
           const value = `http://127.0.0.1:${server.port}${BILLING_PREFIX}${token}`
           if (p.anthropic !== value) { p.anthropic = value; changed = true }
           appliedBilling[p.id] = { before: target, value, token }
+          recordOrigin(billingOrigins, token, p.id, target, validBillingTarget)
           activeBillingTokens.add(token)
           nextBillingStatus.providers.push(p.id)
         } else {
-          if (oursBilling) { p.anthropic = record.before; changed = true }
+          if (oursBilling) { p.anthropic = billingBefore; changed = true }
+          else if (!wanted && !preserveRouting && currentBillingToken !== null && !reason) {
+            reason = "检测到失效的本地转发地址且原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址"
+          }
           delete appliedBilling[p.id]
           if (reason) nextBillingStatus.unavailable[p.id] = reason
         }
         const codexRecord = appliedCodex[p.id]
-        const oursCodexUrl = codexRecord && typeof codexRecord.value === "string" && p.responses === codexRecord.value && validCodexTarget(codexRecord.before)
-        const codexTarget = oursCodexUrl ? codexRecord.before : p.responses
+        const currentCodexToken = extractCodexToken(p.responses)
+        const codexRecordMatches =
+          Boolean(codexRecord && validCodexTarget(codexRecord.before)) &&
+          (p.responses === codexRecord.value ||
+            (currentCodexToken !== null && (typeof codexRecord.token !== "string" || currentCodexToken === codexRecord.token.toLowerCase())))
+        const codexOriginEntry =
+          !codexRecordMatches && currentCodexToken && Object.hasOwn(codexOrigins, currentCodexToken)
+            ? codexOrigins[currentCodexToken]
+            : null
+        const recoveredCodex = Boolean(codexOriginEntry && codexOriginEntry.providerId === p.id && validCodexTarget(codexOriginEntry.before))
+        const oursCodexUrl = codexRecordMatches || recoveredCodex
+        const codexBefore = codexRecordMatches ? codexRecord.before : recoveredCodex ? codexOriginEntry.before : null
+        const codexTokenHint = codexRecordMatches
+          ? typeof codexRecord.token === "string"
+            ? codexRecord.token
+            : currentCodexToken ?? undefined
+          : recoveredCodex
+            ? currentCodexToken
+            : undefined
+        if (oursCodexUrl) {
+          recordOrigin(codexOrigins, codexTokenHint, p.id, codexBefore, validCodexTarget)
+          if (currentCodexToken && currentCodexToken !== codexTokenHint) {
+            recordOrigin(codexOrigins, currentCodexToken, p.id, codexBefore, validCodexTarget)
+          }
+        }
+        const codexTarget = oursCodexUrl ? codexBefore : p.responses
         const codexWanted = !preserveRouting && ownsServer && cfg.codexIdentity && CODEX_METADATA_PROFILES.has(name) && /^codex_cli_rs\//i.test(ua) && responsesWire(p) && typeof codexTarget === "string" && codexTarget.length > 0
         let codexReason = codexWanted ? billingUnavailable(p, globalDirect) : null
         if (codexWanted && !validCodexTarget(codexTarget)) codexReason = "无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Responses 地址"
         if (codexWanted && !codexReason) {
-          const token = codexTransport.register(codexTarget, oursCodexUrl ? codexRecord.token : undefined, {
+          const token = codexTransport.register(codexTarget, codexTokenHint, {
             providerId: p.id,
             seed: codexSeed,
             injectMetadata: cfg.injectMetadata !== false,
@@ -1013,10 +1112,14 @@ function providersApply(cfg, opts = {}) {
           const value = `http://127.0.0.1:${server.port}${CODEX_PREFIX}${token}`
           if (p.responses !== value) { p.responses = value; changed = true }
           appliedCodex[p.id] = { before: codexTarget, value, token }
+          recordOrigin(codexOrigins, token, p.id, codexTarget, validCodexTarget)
           activeCodexTokens.add(token)
           nextCodexStatus.providers.push(p.id)
         } else {
-          if (oursCodexUrl) { p.responses = codexRecord.before; changed = true }
+          if (oursCodexUrl) { p.responses = codexBefore; changed = true }
+          else if (!codexWanted && !preserveRouting && currentCodexToken !== null && !codexReason) {
+            codexReason = "检测到失效的本地转发地址且原地址记录缺失；请先在 Magpie 中恢复原始 Responses 地址"
+          }
           delete appliedCodex[p.id]
           if (codexReason) nextCodexStatus.unavailable[p.id] = codexReason
         }
@@ -1054,8 +1157,10 @@ function providersApply(cfg, opts = {}) {
       JSON.stringify(appliedHeaders) !== JSON.stringify(cfg.appliedHeaders ?? {}) ||
       JSON.stringify(appliedMeta) !== JSON.stringify(cfg.appliedMeta ?? {}) ||
       JSON.stringify(appliedBilling) !== JSON.stringify(cfg.appliedBilling ?? {}) ||
-      JSON.stringify(appliedCodex) !== JSON.stringify(cfg.appliedCodex ?? {})
-    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling, appliedCodex })
+      JSON.stringify(billingOrigins) !== JSON.stringify(cfg.billingOrigins ?? {}) ||
+      JSON.stringify(appliedCodex) !== JSON.stringify(cfg.appliedCodex ?? {}) ||
+      JSON.stringify(codexOrigins) !== JSON.stringify(cfg.codexOrigins ?? {})
+    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling, billingOrigins, appliedCodex, codexOrigins })
     if (ownsServer || preserveRouting) {
       billingTransport.retireExcept(activeBillingTokens)
       nextBillingStatus.providers.sort()
@@ -1064,10 +1169,8 @@ function providersApply(cfg, opts = {}) {
       nextCodexStatus.providers.sort()
       codexStatus = nextCodexStatus
     }
-    try {
-      lastAppliedMtime = cache.mtime
-      lastProvidersMtime = fs.statSync(PROVIDERS_PATH).mtimeMs
-    } catch {}
+    lastAppliedStamp = cache.stamp
+    lastProvidersStamp = fileStamp(PROVIDERS_PATH)
     return changed
   }
   return false
@@ -1080,7 +1183,9 @@ function restoreNativeProvidersSync() {
     Object.keys(cfg.appliedHeaders || {}).length > 0 ||
     Object.keys(cfg.appliedMeta || {}).length > 0 ||
     Object.keys(cfg.appliedBilling || {}).length > 0 ||
-    Object.keys(cfg.appliedCodex || {}).length > 0
+    Object.keys(cfg.billingOrigins || {}).length > 0 ||
+    Object.keys(cfg.appliedCodex || {}).length > 0 ||
+    Object.keys(cfg.codexOrigins || {}).length > 0
   if (!hasApplied) return false
   return providersApply(
     { ...cfg, profile: "off", providerOverrides: {}, excludeProviders: [], injectMetadata: false, claudeBilling: false, codexIdentity: false },
@@ -1661,6 +1766,11 @@ function stop({ restore = false } = {}) {
   clearBindRetries()
   detachLifecycleHooks()
   const wasOwner = Boolean(server && typeof server === "object")
+  if (restore && wasOwner) {
+    try {
+      restoreNativeProvidersSync()
+    } catch {}
+  }
   if (wasOwner) {
     try {
       server.stop(true)
@@ -1670,11 +1780,6 @@ function stop({ restore = false } = {}) {
     delete globalThis.__uaSwitcherServer
   }
   server = null
-  if (restore && wasOwner) {
-    try {
-      restoreNativeProvidersSync()
-    } catch {}
-  }
 }
 
 function onProcessExit() {
@@ -1742,14 +1847,14 @@ function startServer() {
       !cfg.codexIdentity &&
       !Object.keys(cfg.appliedBilling).length &&
       !Object.keys(cfg.appliedCodex).length &&
+      !Object.keys(cfg.billingOrigins).length &&
+      !Object.keys(cfg.codexOrigins).length &&
       cfg.profile !== "codex" &&
       !Object.values(cfg.providerOverrides || {}).includes("codex")
     ) return
-    let mtime = -1
-    try { mtime = fs.statSync(PROVIDERS_PATH).mtimeMs } catch {}
-    let settingsStamp = ""
-    try { const stat = fs.statSync(path.join(path.dirname(PROVIDERS_PATH), "settings.json")); settingsStamp = `${stat.mtimeMs}:${stat.size}` } catch {}
-    if (cache.mtime !== lastAppliedMtime || mtime !== lastProvidersMtime || settingsStamp !== lastBillingSettingsStamp) providersApply(cfg)
+    const provStamp = fileStamp(PROVIDERS_PATH)
+    const settingsStamp = fileStamp(path.join(path.dirname(PROVIDERS_PATH), "settings.json"))
+    if (cache.stamp !== lastAppliedStamp || provStamp !== lastProvidersStamp || settingsStamp !== lastBillingSettingsStamp) providersApply(cfg)
   }, 1000)
   billingWatch.unref?.()
 }

@@ -151,6 +151,86 @@ try {
   slow = true
   const slowReply = await send(providers().find(p => p.id === "b").anthropic)
   check("stream survives a model pause longer than ten seconds", Array.isArray(JSON.parse(await slowReply.text()).system), true)
+  slow = false
+
+  // Regression tests for Issue #8: normalized loopback URLs, billingOrigins recovery,
+  // orphaned loopback warnings, and stop({ restore: true }) ordering.
+  await set("claude-code")
+  await config({ claudeBilling: true })
+  const activeRouteB = providers().find(p => p.id === "b").anthropic
+  const activeTokenB = activeRouteB.split("/_ua_claude/")[1]
+  // 1. Trailing slash / /v1 / localhost / different port is still recognized as ours
+  const mutatedPs = providers()
+  mutatedPs.find(p => p.id === "b").anthropic = `http://localhost:9999/_ua_claude/${activeTokenB}/v1/`
+  fs.writeFileSync(provPath, JSON.stringify({ providers: mutatedPs }))
+  await config({ claudeBilling: true })
+  check("normalized loopback variant restores back to active route", providers().find(p => p.id === "b").anthropic, activeRouteB)
+  check("normalized loopback variant still serves 200", (await send(activeRouteB)).status, 200)
+  // And restores original target when disabled even if normalized
+  const mutatedPs2 = providers()
+  mutatedPs2.find(p => p.id === "b").anthropic = `${activeRouteB}/`
+  fs.writeFileSync(provPath, JSON.stringify({ providers: mutatedPs2 }))
+  await config({ claudeBilling: false })
+  check("normalized loopback variant restores original on disable", providers().find(p => p.id === "b").anthropic, original)
+
+  // 2. Stale Magpie write-back recovery via billingOrigins (both when disabled and when re-enabled)
+  const staleWriteback1 = providers()
+  staleWriteback1.find(p => p.id === "b").anthropic = activeRouteB
+  fs.writeFileSync(provPath, JSON.stringify({ providers: staleWriteback1 }))
+  await config({ claudeBilling: false })
+  check("stale loopback write-back auto-restores original when billing off", providers().find(p => p.id === "b").anthropic, original)
+
+  const staleWriteback2 = providers()
+  staleWriteback2.find(p => p.id === "b").anthropic = `http://127.0.0.1:43210/_ua_claude/${activeTokenB}/`
+  fs.writeFileSync(provPath, JSON.stringify({ providers: staleWriteback2 }))
+  await config({ claudeBilling: true })
+  const healedRouteB = providers().find(p => p.id === "b").anthropic
+  check("stale loopback write-back heals when re-enabled", healedRouteB.includes("/_ua_claude/"), true)
+  check("healed route serves 200 instead of 404", (await send(healedRouteB)).status, 200)
+
+  // 3. Manual external URL edit still wins over both appliedBilling and billingOrigins
+  const manualEdit = providers()
+  manualEdit.find(p => p.id === "b").anthropic = original + "/manual2"
+  fs.writeFileSync(provPath, JSON.stringify({ providers: manualEdit }))
+  await config({ claudeBilling: false })
+  check("manual external URL wins over billingOrigins", providers().find(p => p.id === "b").anthropic, original + "/manual2")
+  // Restore original before orphaned & stop tests
+  const resetPs = providers()
+  resetPs.find(p => p.id === "b").anthropic = original
+  fs.writeFileSync(provPath, JSON.stringify({ providers: resetPs }))
+  await config({ claudeBilling: true })
+
+  // 4. Orphaned unknown /_ua_claude/<48-hex> surfaces unavailable even when claudeBilling is off
+  const unknownRoute = `http://127.0.0.1:3426/_ua_claude/${"a".repeat(48)}`
+  const orphanPs = providers()
+  orphanPs.find(p => p.id === "b").anthropic = unknownRoute
+  fs.writeFileSync(provPath, JSON.stringify({ providers: orphanPs }))
+  await config({ claudeBilling: false })
+  const orphanState = await state()
+  check("orphaned loopback route surfaces warning when billing off", typeof orphanState.billing?.unavailable?.b, "string")
+  check("orphaned loopback route left intact for user edit", providers().find(p => p.id === "b").anthropic, unknownRoute)
+
+  // 5. stop({ restore: true }) restores providers.json before releasing port and preserves billingOrigins
+  const cleanPs = providers()
+  cleanPs.find(p => p.id === "b").anthropic = original
+  fs.writeFileSync(provPath, JSON.stringify({ providers: cleanPs }))
+  await config({ claudeBilling: true })
+  const preStopRoute = providers().find(p => p.id === "b").anthropic
+  const preStopToken = preStopRoute.split("/_ua_claude/")[1]
+  _internal.stop({ restore: true })
+  check("stop({ restore: true }) restores providers.json", providers().find(p => p.id === "b").anthropic, original)
+  const savedCfgAfterStop = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
+  check("stop({ restore: true }) preserves billingOrigins backup", savedCfgAfterStop.billingOrigins?.[preStopToken], { providerId: "b", before: original })
+
+  // Simulate stale Magpie write-back before fresh plugin startup
+  const staleBeforeStart = providers()
+  staleBeforeStart.find(p => p.id === "b").anthropic = preStopRoute
+  fs.writeFileSync(provPath, JSON.stringify({ providers: staleBeforeStart }))
+  await UASwitcherPlugin({}, {})
+  base = `http://127.0.0.1:${globalThis.__uaSwitcherServer.port}`
+  const postRestartRoute = providers().find(p => p.id === "b").anthropic
+  check("fresh startup recovers stale write-back via billingOrigins", postRestartRoute.includes("/_ua_claude/"), true)
+  check("recovered route after restart forwards with 200", (await send(postRestartRoute)).status, 200)
   console.log(JSON.stringify({ checks, allPassed: true, liveConfigTouched: false }))
 } finally {
   echo.stop(true)
