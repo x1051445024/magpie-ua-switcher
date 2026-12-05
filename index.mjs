@@ -24,7 +24,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { randomBytes, randomUUID } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { gunzipSync } from "node:zlib"
 import { fileURLToPath } from "node:url"
 import {
@@ -38,9 +38,23 @@ import {
 } from "./paths.mjs"
 import { CLAUDE_CODE_PROFILES, formatUserId, isOurMetadata, peekBaseId, resetUserIdMemo, userId } from "./userid.mjs"
 import { BILLING_BODY_LIMIT, BILLING_PREFIX, billingUnavailable, createBillingTransport, validBillingTarget } from "./claude-billing.mjs"
+import {
+  CODEX_BODY_LIMIT,
+  CODEX_PREFIX,
+  UUID_V4_RE,
+  buildCodexClientMetadata,
+  codexScopeForProvider,
+  createCodexTransport,
+  deriveCodexIds,
+  isOurCodexClientMetadata,
+  newCodexSessionId,
+  validCodexTarget,
+} from "./codex-identity.mjs"
 
 let billingTransport = createBillingTransport()
 let billingStatus = { providers: [], unavailable: {} }
+let codexTransport = createCodexTransport()
+let codexStatus = { providers: [], unavailable: {} }
 let billingWatch = null
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -83,6 +97,8 @@ function refreshPaths() {
     lastBillingSettingsStamp = ""
     billingTransport = createBillingTransport()
     billingStatus = { providers: [], unavailable: {} }
+    codexTransport = createCodexTransport()
+    codexStatus = { providers: [], unavailable: {} }
     skippedUserHeaders = Object.create(null)
   }
 }
@@ -96,7 +112,7 @@ const DEFAULT_PORT = 3426
 // fetched value. zcode and aiSdk ship no public npm package to track, so they
 // move only when bumped here or pinned.
 const DEFAULT_VERSIONS = {
-  codex: "0.173.0",
+  codex: "0.174.0",
   "claude-code": "2.1.310",
   pi: "1.7.0", // pi's own CLI/SDK version (OpenAI / non-Anthropic UA)
   piClaude: "2.1.322", // claude-cli version pi presents on Anthropic-style APIs (from @earendil-works/pi-ai)
@@ -138,48 +154,13 @@ function newOpencodeSessionId() {
 }
 const OPENCODE_SESSION_ID = newOpencodeSessionId()
 
-const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-
 // Official codex_cli_rs generates an ephemeral thread/session UUID on start,
 // persists an installation UUID, and sends companion fingerprint headers plus
 // Responses client_metadata. Strict upstream gateways (such as Sub2API or
 // new.sharedchat.cc with codex_access_restricted) check these fields.
-function newCodexSessionId() {
-  try {
-    return randomUUID()
-  } catch {
-    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-      const r = (Math.random() * 16) | 0
-      return (c === "x" ? r : (r & 0x3) | 0x8).toString(16)
-    })
-  }
-}
 const CODEX_SESSION_ID = newCodexSessionId()
 const CODEX_INSTALLATION_ID = newCodexSessionId()
 const CODEX_METADATA_PROFILES = new Set(["codex"])
-const CODEX_CLIENT_METADATA_KEYS = ["x-codex-installation-id", "session_id", "thread_id", "x-codex-window-id"]
-
-function buildCodexClientMetadata(sessionId, installId) {
-  return {
-    "x-codex-installation-id": installId,
-    session_id: sessionId,
-    thread_id: sessionId,
-    "x-codex-window-id": `${sessionId}:0`,
-  }
-}
-
-function isOurCodexClientMetadata(v, { installId = null, sessionId = null, recordedInLedger = false } = {}) {
-  if (!v || typeof v !== "object" || Array.isArray(v)) return false
-  const keys = Object.keys(v)
-  if (keys.length !== CODEX_CLIENT_METADATA_KEYS.length) return false
-  for (const k of CODEX_CLIENT_METADATA_KEYS) {
-    if (!Object.hasOwn(v, k) || typeof v[k] !== "string") return false
-  }
-  if (!UUID_V4_RE.test(v["x-codex-installation-id"]) || !UUID_V4_RE.test(v.session_id)) return false
-  if (v.thread_id !== v.session_id || v["x-codex-window-id"] !== `${v.session_id}:0`) return false
-  if (installId) return v["x-codex-installation-id"].toLowerCase() === installId.toLowerCase()
-  return Boolean(recordedInLedger && sessionId && v.session_id.toLowerCase() === sessionId.toLowerCase())
-}
 
 // Antigravity Hub build changelists, as published with each release. A version
 // missing here omits cl= entirely — claiming another build's CL would be a lie
@@ -339,6 +320,8 @@ const DEFAULTS = {
   sessionIds: {},
   claudeBilling: false,
   appliedBilling: {},
+  codexIdentity: false,
+  appliedCodex: {},
   autoVersions: true,
   updateEveryHours: 24,
   registry: null, // extra npm registry tried first, e.g. https://registry.npmmirror.com
@@ -421,6 +404,8 @@ function normalize(raw) {
   c.injectMetadata = c.injectMetadata !== false
   c.claudeBilling = c.claudeBilling === true
   c.appliedBilling = c.appliedBilling && typeof c.appliedBilling === "object" && !Array.isArray(c.appliedBilling) ? c.appliedBilling : {}
+  c.codexIdentity = c.codexIdentity === true
+  c.appliedCodex = c.appliedCodex && typeof c.appliedCodex === "object" && !Array.isArray(c.appliedCodex) ? c.appliedCodex : {}
   return c
 }
 
@@ -834,13 +819,17 @@ function providersApply(cfg, opts = {}) {
     const appliedHeaders = Object.assign(Object.create(null), cfg.appliedHeaders)
     const appliedMeta = Object.assign(Object.create(null), cfg.appliedMeta)
     const appliedBilling = Object.assign(Object.create(null), cfg.appliedBilling)
+    const appliedCodex = Object.assign(Object.create(null), cfg.appliedCodex)
     const ownsServer = server && typeof server === "object"
     if (ownsServer) {
       const present = new Set(json.providers.filter((p) => p && typeof p.id === "string").map((p) => p.id))
       for (const id of Object.keys(appliedBilling)) if (!present.has(id)) delete appliedBilling[id]
+      for (const id of Object.keys(appliedCodex)) if (!present.has(id)) delete appliedCodex[id]
     }
     const activeBillingTokens = new Set()
     const nextBillingStatus = { providers: [], unavailable: Object.create(null) }
+    const activeCodexTokens = new Set()
+    const nextCodexStatus = { providers: [], unavailable: Object.create(null) }
     let globalDirect = false
     const settingsPath = path.join(path.dirname(PROVIDERS_PATH), "settings.json")
     try { globalDirect = JSON.parse(fs.readFileSync(settingsPath, "utf8")).proxy === "direct" } catch {}
@@ -856,12 +845,21 @@ function providersApply(cfg, opts = {}) {
       if (!p || typeof p !== "object" || typeof p.id !== "string") continue
       const name =
         cfg.excludeProviders.includes(p.id) ? "off" : wantedProfile(cfg, p.id)
+      const codexSeed = cfg.sessionIds?.codexInstallation ?? CODEX_INSTALLATION_ID
+      const { installationId: codexInstallId, sessionId: codexSid } = deriveCodexIds(codexSeed, codexScopeForProvider(p))
       const headers = {}
       if (name && name !== "off") {
         const form = resolveForm(profiles[name], wireOf(p))
         if (form && form.ua) {
           putHeader(headers, "User-Agent", form.ua)
           for (const [k, v] of Object.entries(form.headers || {})) putHeader(headers, k, String(v))
+          if (name === "codex") {
+            putHeader(headers, "x-codex-window-id", `${codexSid}:0`)
+            putHeader(headers, "x-codex-installation-id", codexInstallId)
+            putHeader(headers, "session-id", codexSid)
+            putHeader(headers, "thread-id", codexSid)
+            putHeader(headers, "x-client-request-id", codexSid)
+          }
         }
       }
       const merged = { ...(p.headers ?? {}) }
@@ -934,12 +932,23 @@ function providersApply(cfg, opts = {}) {
       } else if ("metadata" in eb && ours) {
         delete eb.metadata
       }
-      const codexSid = cfg.sessionIds?.codex ?? CODEX_SESSION_ID
-      const codexInstallId = cfg.sessionIds?.codexInstallation ?? CODEX_INSTALLATION_ID
       const wantsCodexMeta = !preserveRouting && cfg.injectMetadata !== false && CODEX_METADATA_PROFILES.has(name) && responsesWire(p)
       const claimedCodex = mine.includes("client_metadata")
+      const providerFallbackInstallId = deriveCodexIds(codexSeed, "provider:" + p.id).installationId
+      const multiKeyInstallIds = Array.isArray(p.keys)
+        ? p.keys
+            .map((k) => (typeof k?.key === "string" && k.key.trim() ? deriveCodexIds(codexSeed, "key:" + k.key.trim()).installationId : ""))
+            .filter(Boolean)
+        : []
+      const knownInstallIds = Array.from(new Set([
+        codexInstallId,
+        providerFallbackInstallId,
+        ...multiKeyInstallIds,
+        cfg.sessionIds?.codexInstallation,
+        previous?.["x-codex-installation-id"]?.value,
+      ].filter(Boolean)))
       const oursCodex = isOurCodexClientMetadata(eb.client_metadata, {
-        installId: codexInstallId,
+        knownInstallIds,
         sessionId: codexSid,
         recordedInLedger: claimedCodex,
       })
@@ -988,6 +997,29 @@ function providersApply(cfg, opts = {}) {
           delete appliedBilling[p.id]
           if (reason) nextBillingStatus.unavailable[p.id] = reason
         }
+        const codexRecord = appliedCodex[p.id]
+        const oursCodexUrl = codexRecord && typeof codexRecord.value === "string" && p.responses === codexRecord.value && validCodexTarget(codexRecord.before)
+        const codexTarget = oursCodexUrl ? codexRecord.before : p.responses
+        const codexWanted = !preserveRouting && ownsServer && cfg.codexIdentity && CODEX_METADATA_PROFILES.has(name) && /^codex_cli_rs\//i.test(ua) && responsesWire(p) && typeof codexTarget === "string" && codexTarget.length > 0
+        let codexReason = codexWanted ? billingUnavailable(p, globalDirect) : null
+        if (codexWanted && !validCodexTarget(codexTarget)) codexReason = "无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Responses 地址"
+        if (codexWanted && !codexReason) {
+          const token = codexTransport.register(codexTarget, oursCodexUrl ? codexRecord.token : undefined, {
+            providerId: p.id,
+            seed: codexSeed,
+            injectMetadata: cfg.injectMetadata !== false,
+            knownInstallIds,
+          })
+          const value = `http://127.0.0.1:${server.port}${CODEX_PREFIX}${token}`
+          if (p.responses !== value) { p.responses = value; changed = true }
+          appliedCodex[p.id] = { before: codexTarget, value, token }
+          activeCodexTokens.add(token)
+          nextCodexStatus.providers.push(p.id)
+        } else {
+          if (oursCodexUrl) { p.responses = codexRecord.before; changed = true }
+          delete appliedCodex[p.id]
+          if (codexReason) nextCodexStatus.unavailable[p.id] = codexReason
+        }
       }
     }
     if (changed) {
@@ -1021,12 +1053,16 @@ function providersApply(cfg, opts = {}) {
       JSON.stringify(applied) !== JSON.stringify(cfg.applied ?? {}) ||
       JSON.stringify(appliedHeaders) !== JSON.stringify(cfg.appliedHeaders ?? {}) ||
       JSON.stringify(appliedMeta) !== JSON.stringify(cfg.appliedMeta ?? {}) ||
-      JSON.stringify(appliedBilling) !== JSON.stringify(cfg.appliedBilling ?? {})
-    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling })
+      JSON.stringify(appliedBilling) !== JSON.stringify(cfg.appliedBilling ?? {}) ||
+      JSON.stringify(appliedCodex) !== JSON.stringify(cfg.appliedCodex ?? {})
+    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling, appliedCodex })
     if (ownsServer || preserveRouting) {
       billingTransport.retireExcept(activeBillingTokens)
       nextBillingStatus.providers.sort()
       billingStatus = nextBillingStatus
+      codexTransport.retireExcept(activeCodexTokens)
+      nextCodexStatus.providers.sort()
+      codexStatus = nextCodexStatus
     }
     try {
       lastAppliedMtime = cache.mtime
@@ -1043,10 +1079,11 @@ function restoreNativeProvidersSync() {
     Object.keys(cfg.applied || {}).length > 0 ||
     Object.keys(cfg.appliedHeaders || {}).length > 0 ||
     Object.keys(cfg.appliedMeta || {}).length > 0 ||
-    Object.keys(cfg.appliedBilling || {}).length > 0
+    Object.keys(cfg.appliedBilling || {}).length > 0 ||
+    Object.keys(cfg.appliedCodex || {}).length > 0
   if (!hasApplied) return false
   return providersApply(
-    { ...cfg, profile: "off", providerOverrides: {}, excludeProviders: [], injectMetadata: false, claudeBilling: false },
+    { ...cfg, profile: "off", providerOverrides: {}, excludeProviders: [], injectMetadata: false, claudeBilling: false, codexIdentity: false },
     { preserveRouting: true },
   )
 }
@@ -1118,6 +1155,15 @@ async function chatHeaders(msg, out) {
     if (!form || !form.ua) return
     putHeader(out.headers, "User-Agent", form.ua)
     for (const [k, v] of Object.entries(form.headers || {})) putHeader(out.headers, k, String(v))
+    if (wanted === "codex") {
+      const codexSeed = cfg.sessionIds?.codexInstallation ?? CODEX_INSTALLATION_ID
+      const { installationId: codexInstallId, sessionId: codexSid } = deriveCodexIds(codexSeed, "provider:" + providerID)
+      putHeader(out.headers, "x-codex-window-id", `${codexSid}:0`)
+      putHeader(out.headers, "x-codex-installation-id", codexInstallId)
+      putHeader(out.headers, "session-id", codexSid)
+      putHeader(out.headers, "thread-id", codexSid)
+      putHeader(out.headers, "x-client-request-id", codexSid)
+    }
     if (cfg.log !== "off") {
       const tag = `${providerID || "?"} ← ${wanted} [${protocol}]`
       if (cfg.log === "always" || seen.get(providerID) !== tag) {
@@ -1312,6 +1358,8 @@ function state() {
     injectMetadata: cfg.injectMetadata !== false,
     claudeBilling: cfg.claudeBilling,
     billing: { ...billingStatus, via: "loopback", maxBodyMiB: 64 },
+    codexIdentity: cfg.codexIdentity,
+    codex: { ...codexStatus, via: "loopback", maxBodyMiB: 64 },
     metadata: {
       via: "extraBody",
       profiles: [...CLAUDE_CODE_PROFILES, ...CODEX_METADATA_PROFILES],
@@ -1441,6 +1489,10 @@ async function handle(req) {
     if (!hostOk) return json({ error: "invalid transport host" }, 403)
     return billingTransport.handle(req)
   }
+  if (url.pathname.startsWith(CODEX_PREFIX)) {
+    if (!hostOk) return json({ error: "invalid transport host" }, 403)
+    return codexTransport.handle(req)
+  }
   const origin = req.headers.get("origin")
   const embeddedOrigin = hostOk && (!origin || origin === "null")
   const uiRoute = /^\/_ua_ui\/([0-9a-f]{48})\/(.*)$/.exec(url.pathname)
@@ -1553,6 +1605,10 @@ async function handleUI(req, url, embedded) {
         if (typeof body.claudeBilling !== "boolean") throw new Error("claudeBilling 必须是布尔值")
         patch.claudeBilling = body.claudeBilling
       }
+      if ("codexIdentity" in body) {
+        if (typeof body.codexIdentity !== "boolean") throw new Error("codexIdentity 必须是布尔值")
+        patch.codexIdentity = body.codexIdentity
+      }
       if ("autoVersions" in body) {
         if (typeof body.autoVersions !== "boolean") throw new Error("autoVersions 必须是布尔值")
         patch.autoVersions = body.autoVersions
@@ -1652,7 +1708,7 @@ function bindAttempt(scheduleRetries = true) {
     server = Bun.serve({
       port: cfg.port,
       hostname: "127.0.0.1",
-      maxRequestBodySize: BILLING_BODY_LIMIT,
+      maxRequestBodySize: Math.max(BILLING_BODY_LIMIT, CODEX_BODY_LIMIT),
       idleTimeout: 0, // Magpie owns turn timeouts; model streams may pause >10s.
       fetch: handle,
     })
@@ -1681,7 +1737,14 @@ function startServer() {
   billingWatch = setInterval(() => {
     if (!server || typeof server !== "object") return
     const cfg = loadCfg()
-    if (!cfg.claudeBilling && !Object.keys(cfg.appliedBilling).length) return
+    if (
+      !cfg.claudeBilling &&
+      !cfg.codexIdentity &&
+      !Object.keys(cfg.appliedBilling).length &&
+      !Object.keys(cfg.appliedCodex).length &&
+      cfg.profile !== "codex" &&
+      !Object.values(cfg.providerOverrides || {}).includes("codex")
+    ) return
     let mtime = -1
     try { mtime = fs.statSync(PROVIDERS_PATH).mtimeMs } catch {}
     let settingsStamp = ""

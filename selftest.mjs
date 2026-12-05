@@ -91,9 +91,9 @@ await setOverrides({ any: "codex", constructor: "codex" })
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const CODEX_WINDOW_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:0$/i
 let h = await apply("any", "@ai-sdk/anthropic")
-eq("codex ua shape", /^codex_cli_rs\/0\.173\.0 \(.+; .+\) /.test(h["User-Agent"] ?? ""), true)
+eq("codex ua shape", /^codex_cli_rs\/0\.174\.0 \(.+; .+\) /.test(h["User-Agent"] ?? ""), true)
 eq("codex originator", h["originator"], "codex_cli_rs")
-eq("codex version header", h["version"], "0.173.0")
+eq("codex version header", h["version"], "0.174.0")
 eq("codex x-codex-window-id shape", CODEX_WINDOW_RE.test(h["x-codex-window-id"] ?? ""), true)
 eq("codex session-id shape", UUID_RE.test(h["session-id"] ?? ""), true)
 eq("codex thread-id matches session-id", h["thread-id"], h["session-id"])
@@ -190,8 +190,8 @@ const cfgUnpinned = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
 delete cfgUnpinned.versions
 fs.writeFileSync(cfgPath, JSON.stringify(cfgUnpinned))
 h = await apply("any", "@ai-sdk/anthropic")
-eq("unpinned falls back to builtin", String(h["User-Agent"]).startsWith("codex_cli_rs/0.173.0 ("), true)
-eq("unpinned version header falls back to builtin", h["version"], "0.173.0")
+eq("unpinned falls back to builtin", String(h["User-Agent"]).startsWith("codex_cli_rs/0.174.0 ("), true)
+eq("unpinned version header falls back to builtin", h["version"], "0.174.0")
 vs = await (await fetch(base + "/versions")).json()
 eq("fallback source is builtin", vs.values.codex.source, "builtin")
 
@@ -217,8 +217,8 @@ eq("plugins.json contents untouched", fs.readFileSync(pluginListPath, "utf8"), p
 let ps = Object.fromEntries(prov().map((p) => [p.id, p]))
 if (process.platform !== "win32") eq("native rewrite keeps providers.json 0600", (fs.statSync(provPath).mode & 0o777).toString(8), "600")
 eq("native rewrite leaves no temp file", fs.existsSync(provPath + ".ua-switcher.tmp"), false)
-eq("native responses UA", String(ps["p-responses"].headers["User-Agent"]).startsWith("codex_cli_rs/0.173.0 ("), true)
-eq("native responses originator+beta+version", [ps["p-responses"].headers["originator"], ps["p-responses"].headers["OpenAI-Beta"], ps["p-responses"].headers["version"]], ["codex_cli_rs", "responses=experimental", "0.173.0"])
+eq("native responses UA", String(ps["p-responses"].headers["User-Agent"]).startsWith("codex_cli_rs/0.174.0 ("), true)
+eq("native responses originator+beta+version", [ps["p-responses"].headers["originator"], ps["p-responses"].headers["OpenAI-Beta"], ps["p-responses"].headers["version"]], ["codex_cli_rs", "responses=experimental", "0.174.0"])
 eq("native responses x-codex-window-id", CODEX_WINDOW_RE.test(ps["p-responses"].headers["x-codex-window-id"] ?? ""), true)
 eq("native responses session-id", UUID_RE.test(ps["p-responses"].headers["session-id"] ?? ""), true)
 eq("native responses thread+request+install ids", [
@@ -925,7 +925,15 @@ writeProviders((ps) => {
   pa.responses = "https://relay.example/v1"
 })
 await setProfile("codex")
-eq("mixed provider with responses URL receives codex client_metadata", codexMetaOf("p-anthropic"), codexMeta)
+const mixedAnthropicHdrs = providerOf("p-anthropic")?.headers ?? {}
+eq("mixed provider with responses URL receives its own codex client_metadata", codexMetaOf("p-anthropic"), {
+  "x-codex-installation-id": mixedAnthropicHdrs["x-codex-installation-id"],
+  session_id: mixedAnthropicHdrs["session-id"],
+  thread_id: mixedAnthropicHdrs["thread-id"],
+  "x-codex-window-id": mixedAnthropicHdrs["x-codex-window-id"],
+})
+eq("mixed provider gets distinct installation id from p-responses", mixedAnthropicHdrs["x-codex-installation-id"] !== codexRespHdrs["x-codex-installation-id"], true)
+eq("mixed provider gets distinct session id from p-responses", mixedAnthropicHdrs["session-id"] !== codexRespHdrs["session-id"], true)
 await setProfile("off")
 eq("off cleans mixed provider codex client_metadata", providerOf("p-anthropic")?.extraBody ?? null, null)
 writeProviders((ps) => {
@@ -933,6 +941,152 @@ writeProviders((ps) => {
   delete pa.baseAPI
   delete pa.responses
 })
+
+// --- Per-provider / per-key Codex identity isolation & loopback transport (Issue #7 v1.9.7) ---
+{
+  const upstreamMock = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = await req.json().catch(() => ({}))
+      return new Response(
+        JSON.stringify({
+          path: new URL(req.url).pathname,
+          install: req.headers.get("x-codex-installation-id"),
+          session: req.headers.get("session-id"),
+          reqId: req.headers.get("x-client-request-id"),
+          clientMeta: body.client_metadata ?? null,
+        }),
+        { headers: { "content-type": "application/json" } },
+      )
+    },
+  })
+  const settingsPath = path.join(taskTestRoot, "settings.json")
+  const prevSettings = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, "utf8") : null
+  try {
+    writeProviders((ps) => {
+      ps.push({ id: "sc-acc-2", key: "sk-acc-2", responses: `http://127.0.0.1:${upstreamMock.port}/codex`, baseAPI: "responses", proxy: "direct" })
+    })
+    await setProfile("codex")
+    const hA = providerOf("p-responses")?.headers ?? {}
+    const hB = providerOf("sc-acc-2")?.headers ?? {}
+    const mA = codexMetaOf("p-responses")
+    const mB = codexMetaOf("sc-acc-2")
+    eq("distinct providers/keys get distinct x-codex-installation-id", hA["x-codex-installation-id"] !== hB["x-codex-installation-id"], true)
+    eq("distinct providers/keys get distinct session-id", hA["session-id"] !== hB["session-id"], true)
+    eq("distinct providers/keys get distinct client_metadata", mA["x-codex-installation-id"] !== mB["x-codex-installation-id"], true)
+    eq("sc-acc-2 headers match sc-acc-2 client_metadata", mB["x-codex-installation-id"], hB["x-codex-installation-id"])
+
+    // Swapping p.key cleanly rotates headers and client_metadata without leaving stale Key 1 metadata
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").key = "sk-acc-3"
+    })
+    await setProfile("codex")
+    const hB2 = providerOf("sc-acc-2")?.headers ?? {}
+    const mB2 = codexMetaOf("sc-acc-2")
+    eq("swapping key rotates x-codex-installation-id", hB2["x-codex-installation-id"] !== hB["x-codex-installation-id"], true)
+    eq("swapping key rotates client_metadata to new key", mB2["x-codex-installation-id"], hB2["x-codex-installation-id"])
+
+    // Upgrading legacy v1.9.6 global codexInstallation client_metadata replaces it cleanly
+    const globalInstallId = cfgDoc().sessionIds?.codexInstallation
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").extraBody = {
+        client_metadata: {
+          "x-codex-installation-id": globalInstallId,
+          session_id: "11111111-1111-4111-8111-111111111111",
+          thread_id: "11111111-1111-4111-8111-111111111111",
+          "x-codex-window-id": "11111111-1111-4111-8111-111111111111:0",
+        },
+      }
+    })
+    await setProfile("codex")
+    eq("legacy v1.9.6 global client_metadata upgrades to per-key derived metadata", codexMetaOf("sc-acc-2"), mB2)
+
+    // Non-direct proxy rejects codexIdentity loopback with unavailable reason
+    fs.writeFileSync(settingsPath, JSON.stringify({ proxy: null }))
+    writeProviders((ps) => {
+      delete ps.find((p) => p.id === "sc-acc-2").proxy
+    })
+    await postCfg({ codexIdentity: true })
+    const stBlocked = await (await fetch(`${base}/state`)).json()
+    eq("codexIdentity rejects inherited non-direct proxy", typeof stBlocked.codex?.unavailable?.["sc-acc-2"], "string")
+    eq("non-direct provider keeps original responses URL", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex`)
+
+    // Direct proxy enables loopback rewrite and isolates multi-key requests dynamically
+    writeProviders((ps) => {
+      ps.find((p) => p.id === "sc-acc-2").proxy = "direct"
+    })
+    await postCfg({ codexIdentity: true })
+    const stActive = await (await fetch(`${base}/state`)).json()
+    eq("state codex.providers includes direct responses provider", stActive.codex?.providers?.includes("sc-acc-2"), true)
+    const loopbackUrl = providerOf("sc-acc-2")?.responses ?? ""
+    eq("sc-acc-2 responses URL rewritten to /_ua_codex/", loopbackUrl.includes("/_ua_codex/"), true)
+
+    const rKey1 = await (
+      await fetch(`${loopbackUrl}/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": providerOf("sc-acc-2").headers["User-Agent"], authorization: "Bearer sk-multi-1" },
+        body: JSON.stringify({ model: "gpt-5.6-codex", client_metadata: mB2 }),
+      })
+    ).json()
+    const rKey2 = await (
+      await fetch(`${loopbackUrl}/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": providerOf("sc-acc-2").headers["User-Agent"], authorization: "Bearer sk-multi-2" },
+        body: JSON.stringify({ model: "gpt-5.6-codex", client_metadata: mB2 }),
+      })
+    ).json()
+    eq("loopback isolates multi-key install ids", rKey1.install !== rKey2.install, true)
+    eq("loopback isolates multi-key session ids", rKey1.session !== rKey2.session, true)
+    eq("loopback updates body client_metadata per key", [rKey1.clientMeta["x-codex-installation-id"], rKey2.clientMeta["x-codex-installation-id"]], [rKey1.install, rKey2.install])
+
+    // Multi-key provider (p.key empty, p.keys[] populated) still recognizes static provider:<id> client_metadata as ours
+    writeProviders((ps) => {
+      const p = ps.find((x) => x.id === "sc-acc-2")
+      p.key = ""
+      p.keys = [{ key: "sk-pool-a" }, { key: "sk-pool-b" }]
+    })
+    await setProfile("codex")
+    const poolLoopbackUrl = providerOf("sc-acc-2")?.responses ?? ""
+    const poolStaticMeta = codexMetaOf("sc-acc-2")
+    const rPoolA = await (
+      await fetch(`${poolLoopbackUrl}/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": providerOf("sc-acc-2").headers["User-Agent"], authorization: "Bearer sk-pool-a" },
+        body: JSON.stringify({ model: "gpt-5.6-codex", client_metadata: poolStaticMeta }),
+      })
+    ).json()
+    const rPoolB = await (
+      await fetch(`${poolLoopbackUrl}/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": providerOf("sc-acc-2").headers["User-Agent"], authorization: "Bearer sk-pool-b" },
+        body: JSON.stringify({ model: "gpt-5.6-codex", client_metadata: poolStaticMeta }),
+      })
+    ).json()
+    eq("keyless p.keys[] pool isolates install ids per key", rPoolA.install !== rPoolB.install, true)
+    eq("keyless p.keys[] pool replaces static provider:<id> client_metadata per key", [rPoolA.clientMeta["x-codex-installation-id"], rPoolB.clientMeta["x-codex-installation-id"]], [rPoolA.install, rPoolB.install])
+
+    // Toggling codexIdentity off restores original responses URL
+    await postCfg({ codexIdentity: false })
+    eq("codexIdentity=false restores original responses URL", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex`)
+    eq("codexIdentity=false clears appliedCodex ledger", cfgDoc().appliedCodex?.["sc-acc-2"] ?? null, null)
+
+    // Switching profile to off while codexIdentity=true also restores original responses URL
+    await postCfg({ codexIdentity: true })
+    eq("re-enabled codexIdentity rewrites URL again", (providerOf("sc-acc-2")?.responses ?? "").includes("/_ua_codex/"), true)
+    await setProfile("off")
+    eq("off restores original responses URL when codexIdentity=true", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex`)
+    await postCfg({ codexIdentity: false })
+  } finally {
+    upstreamMock.stop(true)
+    if (prevSettings === null) fs.rmSync(settingsPath, { force: true })
+    else fs.writeFileSync(settingsPath, prevSettings)
+    writeProviders((ps) => {
+      const idx = ps.findIndex((p) => p.id === "sc-acc-2")
+      if (idx !== -1) ps.splice(idx, 1)
+    })
+  }
+}
 
 // --- gateway middleware (schema.middleware.mjs): top-level union cleanup ---
 const { onRequest: schemaHook } = await import("./schema.middleware.mjs")

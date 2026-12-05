@@ -27,6 +27,13 @@ Since **1.9.3**, this transport also supplements missing Claude Code Anthropic c
 
 Strict relays may impose further prompt, session or request requirements. The [issue #3](https://github.com/x1051445024/magpie-ua-switcher/issues/3) reporter confirmed that 1.9.0 fixed model tests and initial Pi requests. The new prefill fallback passed isolated real Magpie tests; longer conversations against the reporter's relay still need confirmation.
 
+### Codex multi-account isolation (1.9.7)
+
+Some Codex relays (`codex_access_restricted`) bind or rate-limit accounts by `x-codex-installation-id` and session/thread IDs: sharing one global installation/session fingerprint across two accounts can trigger `403 codex_access_restricted` on the second account.
+
+- **Separate providers (default, no loopback needed)**: Since 1.9.7, when the `codex` profile is active, each Responses-wire provider derives its own deterministic `x-codex-installation-id`, `session-id`, `thread-id`, `x-codex-window-id`, and `extraBody.client_metadata` from its configured `key` (or `provider:<id>` when keyless), using the persisted local `sessionIds` seed. Adding a second account as a second provider (or changing a provider's `key`) automatically gives it an independent Codex identity.
+- **Single provider with multiple keys (`codexIdentity: true`)**: When one provider holds multiple keys (`keys[]` pool in Magpie), static `headers` and `extraBody` cannot change per request on their own. Enable **Codex 多账号隔离（本地转发）** (`codexIdentity: true`, off by default) in the Web UI while `profile` / override is `codex` and the provider proxy is **direct** (same proxy restrictions as `claudeBilling`). The loopback transport (`/_ua_codex/<token>/...`) inspects the outgoing `Authorization: Bearer` / `x-api-key` credential per request, derives an isolated installation/session/thread/window ID per key, generates a fresh `x-client-request-id`, and rewrites plugin-owned `extraBody.client_metadata` on `/responses` (preserving foreign/manually edited `client_metadata` and skipping when `injectMetadata: false`).
+
 Until 1.8.0 this same field came from a **gateway hook** (`hooks.mjs`, declared through `package.json`'s `magpie.hooks`). That hook is gone, and installing an older version on a small box is what fills memory: declaring one makes magpie copy *every* agent request body — the whole history, the system prompt, the tool schemas — across an RPC into its Bun plugin host, deep-clone it there, and re-serialize it for the tamper checks, on every request, including the ones the hook then left alone. See [CHANGELOG](CHANGELOG.md) 1.8.0.
 
 The cheaper path has three boundaries, and one of them is a real loss against 1.7.0:
@@ -93,7 +100,7 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 
 | id | User-Agent | companion headers |
 |---|---|---|
-| `codex` | `codex_cli_rs/0.173.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`, `version`, `x-codex-installation-id`, `x-codex-window-id` (`<uuid>:0`), `session-id`, `thread-id`, `x-client-request-id`; on the responses wire also `OpenAI-Beta: responses=experimental` and `extraBody.client_metadata` |
+| `codex` | `codex_cli_rs/0.174.0 (Windows 10.0.19045; x86_64) WindowsTerminal` | `originator: codex_cli_rs`, `version`, `x-codex-installation-id`, `x-codex-window-id` (`<uuid>:0`), `session-id`, `thread-id`, `x-client-request-id` (derived deterministically per provider/key); on the responses wire also `OpenAI-Beta: responses=experimental` and `extraBody.client_metadata` |
 | `claude-code` | `claude-cli/2.1.310 (external, cli)` | `X-App: cli`; on anthropic also `anthropic-version`, `anthropic-beta: claude-code-20250219,…`, full `X-Stainless-*` set |
 | `pi` | anthropic endpoints: `claude-cli/2.1.322`; responses/default endpoints: `pi/1.7.0 (win32; node/v22.14.0; x64)` | matches real `@earendil-works/pi-ai` stealth/native behavior per protocol (`piClaude` synced from `anthropic-messages.js`) |
 | `zcode` | `ZCode/3.16.3 ai-sdk/anthropic/3.0.81` | `HTTP-Referer`, `X-ZCode-*` |
@@ -129,10 +136,11 @@ The OS segment of codex/pi/antigravity UAs is generated from the machine the plu
 - `versions` — hand pins, e.g. `{"codex": "0.170.0"}`; always beats a fetched value.
 - `injectMetadata` — default true. Write Claude Code's `metadata.user_id` on Messages providers and Codex CLI's `client_metadata` on Responses providers as `extraBody`; off removes what the plugin wrote and touches nothing else.
 - `claudeBilling` — default false. Enable final-wire loopback forwarding for supported native Claude Messages providers; the Web UI shows affected providers and unsupported network settings.
+- `codexIdentity` — default false. Enable per-API-key loopback isolation for supported native Codex Responses providers (`direct` proxy required); isolates `x-codex-installation-id`, session/thread/window IDs, `x-client-request-id`, and `client_metadata` across keys sharing one provider.
 - `overwriteUserHeaders` — default `false`. Global profile switches skip providers that already define colliding user headers (such as a custom `User-Agent`), unless overridden per provider in `providerOverrides` or this option is enabled.
 - `profiles` — custom profiles, merged over the built-ins. Single form: `{ "label", "ua", "headers": { "any": {}, "anthropic": {}, "openai": {} } }`; per-protocol forms: `forms: { anthropic, openai, default }`.
-- `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling` — internal bookkeeping of original/written headers, metadata and forwarding URLs in `providers.json`; don't edit by hand or restore an older ledger while keeping newer provider configuration.
-- `sessionIds` — internal Codex (`codex`, `codexInstallation`) and opencode (`opencode`) identifiers, persisted so host reloads do not regenerate headers/metadata and trigger repeated reloads.
+- `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling` / `appliedCodex` — internal bookkeeping of original/written headers, metadata and forwarding URLs in `providers.json`; don't edit by hand or restore an older ledger while keeping newer provider configuration.
+- `sessionIds` — internal Codex (`codex`, `codexInstallation`, also used as the local seed for per-provider/per-key identity derivation) and opencode (`opencode`) identifiers, persisted so host reloads do not regenerate headers/metadata and trigger repeated reloads.
 
 ### Network access
 

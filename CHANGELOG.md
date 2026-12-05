@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.9.7 - 2026-12-05
+
+**按供应商与 API Key 隔离 Codex 设备与会话身份（Issue #7 多账号 403 修复） / Per-provider and per-API-key Codex identity isolation (Issue #7 multi-account 403 fix)**
+
+### 中文
+
+- 排查 [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7) 新增多账号场景：v1.9.6 在所有供应商与多 Key 之间共用同一套全局 `sessionIds.codex` / `sessionIds.codexInstallation`，导致第二个账号带着与第一个账号完全相同的设备与会话指纹请求 `new.sharedchat.cc` 时被拒为 `HTTP 403, codex_access_restricted`。
+- 升级 `DEFAULT_VERSIONS.codex` 至 `0.174.0`。
+- 新增 `codex-identity.mjs` 模块并在 `index.mjs` 集成：
+  - **多供应商 / 换 Key 默认隔离（无需本机转发）**：结合本地持久化的 `sessionIds.codexInstallation` 种子与每个供应商的 `key`（无 `key` 时回退 `provider:<id>`），通过 HMAC-SHA256 确定性派生独立的 `x-codex-installation-id` 与 `session-id`/`thread-id`/`x-codex-window-id`，同时写入对应的请求头与 `extraBody.client_metadata`，并向后兼容清理旧版 v1.9.6 全局 `client_metadata`。
+  - **单供应商多 Key 池本机转发（`codexIdentity: true`，默认关闭）**：通过 `/_ua_codex/<token>/...` 回环转发识别每次请求的 `Authorization: Bearer` / `x-api-key`，按实际 Key 动态隔离身份请求头与 `/responses` 请求体中的 `client_metadata`（每次请求生成新的 `x-client-request-id`），保留外部手写 `client_metadata`，并沿用直连代理限制与 64 MiB 请求上限、SSR/CORS 校验与安全退出还原机制。
+- 更新 `ui.html`（新增「Codex 多账号隔离（本地转发）」开关与 `#codex-status` 状态提示，更新兜底版本与文案）、`package.json`（加入 `codex-identity.mjs`）及中英文 `README`。
+- 验证：新增 `selftest-codex-identity.mjs`（59 项检查）及 `selftest.mjs` 多账号回归用例，全部 6 组隔离自检（`selftest.mjs`、`selftest-codex-identity.mjs`、`selftest-page.mjs`、`selftest-claude-billing.mjs`、`selftest-claude-prefill.mjs`、`selftest-claude-transport.mjs`）均通过。
+
+### English
+
+- Investigated the multi-account follow-up on [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7): v1.9.6 reused a single global `sessionIds.codex` / `sessionIds.codexInstallation` across all providers and keys, causing a second account on `new.sharedchat.cc` to share the first account's exact fingerprint and get rejected with `HTTP 403, codex_access_restricted`.
+- Bumped `DEFAULT_VERSIONS.codex` to `0.174.0`.
+- Added `codex-identity.mjs` and integrated per-provider / per-key Codex identity isolation in `index.mjs`:
+  - **Per-provider / per-key derivation by default (no loopback needed)**: deterministically derives distinct `x-codex-installation-id` and `session-id`/`thread-id`/`x-codex-window-id` UUIDv4s via HMAC-SHA256 from the persisted local seed and each provider's `key` (or `provider:<id>` fallback), updating both headers and `extraBody.client_metadata` and cleanly upgrading legacy v1.9.6 global `client_metadata`.
+  - **Optional single-provider multi-key loopback transport (`codexIdentity: true`, off by default)**: routes Responses endpoints through `/_ua_codex/<token>/...`, extracts the outgoing `Authorization: Bearer` / `x-api-key` credential per request, isolates all Codex identity headers and `/responses` `client_metadata` per key (with a fresh `x-client-request-id` per request), preserves foreign/manual `client_metadata`, and shares the direct-proxy requirement, 64 MiB body limit, origin checks, and safe URL restoration.
+- Updated `ui.html` (added the Codex multi-account isolation toggle and `#codex-status` indicator, updated fallback version and descriptions), `package.json` (included `codex-identity.mjs`), `README.md`, and `README.zh-CN.md`.
+- Validation: added `selftest-codex-identity.mjs` (59 checks) and multi-account/key-rotation/loopback regression tests in `selftest.mjs`; all 6 isolated selftest suites passed.
+
 ## 1.9.6 - 2026-12-03
 
 **补全 Codex CLI 请求头并注入 Responses `client_metadata` (Issue #7) / Align Codex CLI headers and inject `extraBody.client_metadata` (Issue #7)**

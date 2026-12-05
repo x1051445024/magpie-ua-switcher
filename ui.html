@@ -676,10 +676,15 @@
             <input type="checkbox" id="sw-billing" class="switch-input">
             <span>Claude billing 兼容（本地转发）</span>
           </label>
+          <label class="switch-label" title="为 Codex 档案的原生 Responses 地址启用本地转发，按请求携带的 API Key 动态派生独立 x-codex-installation-id、session-id/thread-id/x-codex-window-id、每次请求 x-client-request-id 及 client_metadata（需直连代理；关闭可恢复原地址）">
+            <input type="checkbox" id="sw-codex-identity" class="switch-input">
+            <span>Codex 多账号身份隔离（本地转发）</span>
+          </label>
         </div>
       </div>
 
-      <p class="section-desc" id="billing-status" style="margin-bottom:18px">Claude billing 兼容默认关闭。开启后跟随档案与排除规则，关闭可恢复原地址。</p>
+      <p class="section-desc" id="billing-status" style="margin-bottom:8px">Claude billing 兼容默认关闭。开启后跟随档案与排除规则，关闭可恢复原地址。</p>
+      <p class="section-desc" id="codex-status" style="margin-bottom:18px">Codex 多账号身份隔离（本地转发）默认关闭。若在同一供应商内配置了多个账号 Key，开启后可按 Key 彻底隔离设备指纹；关闭恢复原地址。</p>
 
       <div id="off-notice" style="display:none;margin-bottom:16px;padding:10px 14px;border-radius:var(--radius-sm);background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);color:var(--text);font-size:0.86em;line-height:1.5">
         <strong>ℹ️ 当前已选择「关闭」：</strong>插件已停止改写 User-Agent、请求头与 <code class="mono">metadata.user_id</code>，但请求仍会经过本插件（包含 Anthropic 工具 schema 兼容中间件 <code class="mono">schema.middleware.mjs</code>）。若希望请求完全不经过本插件，请前往 <strong>Magpie 插件管理</strong> 停用本插件（或仅禁用中间件：<code class="mono">magpie plugin options github:x1051445024/magpie-ua-switcher '{"disable":true}'</code>）。
@@ -855,7 +860,7 @@
       "codex": {
         icon: ICONS["codex"],
         wire: "OpenAI Rust",
-        desc: "模拟官方 Rust 版 Codex CLI，携带 originator / version / 会话指纹头与 Responses client_metadata"
+        desc: "模拟官方 Rust 版 Codex CLI，按供应商/API Key 派生独立 installation/session 指纹头与 Responses client_metadata"
       },
       "pi": {
         icon: ICONS["pi"],
@@ -904,6 +909,10 @@
       profile: "claude-code",
       port: 3426,
       injectMetadata: true,
+      claudeBilling: false,
+      billing: { providers: [], unavailable: {} },
+      codexIdentity: false,
+      codex: { providers: [], unavailable: {} },
       autoVersions: true,
       configPath: "C:\\Users\\Lenovo\\.config\\magpie\\ua-switcher.json",
       providersPath: "C:\\Users\\Lenovo\\.config\\magpie\\providers.json",
@@ -930,7 +939,7 @@
         fetchedAt: Date.now() - 3600000,
         values: {
           "claude-code": { inUse: "2.1.310", source: "builtin", npm: "@anthropic-ai/claude-code", npmLatest: "2.1.310" },
-          "codex": { inUse: "0.173.0", source: "builtin", npm: "@openai/codex", npmLatest: "0.173.0" },
+          "codex": { inUse: "0.174.0", source: "builtin", npm: "@openai/codex", npmLatest: "0.174.0" },
           "pi": { inUse: "1.7.0", source: "builtin", npm: "@earendil-works/pi-ai", npmLatest: "1.7.0" },
           "piClaude": { inUse: "2.1.322", source: "builtin", npm: "@earendil-works/pi-ai#anthropic-messages.js", npmLatest: "2.1.322" },
           "opencode": { inUse: "2.4.2", source: "builtin", npm: "@opencode/cli", npmLatest: "2.4.2" },
@@ -943,7 +952,7 @@
       resolvedProfiles: {
         "off": { ua: "Magpie default upstream headers (no rewrite)" },
         "claude-code": { ua: "claude-cli/2.1.310 (external, cli)" },
-        "codex": { ua: "codex_cli_rs/0.173.0 (Windows NT 10.0; Win64; x64) responses=experimental" },
+        "codex": { ua: "codex_cli_rs/0.174.0 (Windows NT 10.0; Win64; x64) responses=experimental" },
         "pi": { ua: "claude-cli/2.1.322 (Anthropic) | pi/1.7.0 (win32; node/v22.14.0; x64) (OpenAI)" },
         "zcode": { ua: "ZCode/3.16.3 ai-sdk/anthropic/3.0.81 (Windows; AMD64)" },
         "opencode": { ua: "opencode/latest/2.4.2/cli" },
@@ -1021,7 +1030,7 @@
       }
       const v = (k, def) => (verMap[k] && verMap[k].inUse) || def;
       if (id === "claude-code") return `claude-cli/${v("claude-code", "2.1.310")} (external, cli)`;
-      if (id === "codex") return `codex_cli_rs/${v("codex", "0.173.0")} (...)`;
+      if (id === "codex") return `codex_cli_rs/${v("codex", "0.174.0")} (...)`;
       if (id === "pi") return `claude-cli/${v("piClaude", "2.1.322")} (Anthropic) | pi/${v("pi", "1.7.0")} (...) (OpenAI)`;
       if (id === "zcode") return `ZCode/${v("zcode", "3.16.3")} ai-sdk/anthropic/${v("aiSdk", "3.0.81")}`;
       if (id === "opencode") return `opencode/latest/${v("opencode", "2.4.2")}/cli`;
@@ -1053,6 +1062,11 @@
       $("#billing-status").textContent = S.claudeBilling
         ? "Claude billing 兼容已开启 · 生效供应商 " + (billing.providers || []).length + " 个。仅处理 Claude Messages 请求，需直连；每次请求增加本地转发与正文处理。无法启用的原因见下表。"
         : "Claude billing 兼容已关闭。开启后跟随全局档案、单供应商覆盖与排除规则；关闭恢复插件改写的原地址。";
+      $("#sw-codex-identity").checked = S.codexIdentity === true;
+      const codex = S.codex || { providers: [], unavailable: {} };
+      $("#codex-status").textContent = S.codexIdentity
+        ? "Codex 多账号身份隔离已开启 · 生效供应商 " + (codex.providers || []).length + " 个。按请求使用的 API Key 动态派生独立 installation/session 指纹并轮换请求 ID，需直连。无法启用的原因见下表。"
+        : "Codex 多账号身份隔离（本地转发）默认关闭。若在同一供应商内配置了多个账号 Key，开启后可按 Key 彻底隔离设备指纹；关闭恢复原地址。";
 
       const verMap = getVersionValues();
 
@@ -1275,6 +1289,8 @@
               <span class="badge badge-muted">${esc(p.wire || "other")}</span>
               ${(S.billing?.providers || []).includes(p.id) ? '<div style="font-size:0.8em;color:var(--accent);margin-top:5px">billing 已启用</div>' : ''}
               ${S.billing?.unavailable?.[p.id] ? '<div style="font-size:0.8em;color:var(--text-muted);margin-top:5px">' + esc(S.billing.unavailable[p.id]) + '</div>' : ''}
+              ${(S.codex?.providers || []).includes(p.id) ? '<div style="font-size:0.8em;color:var(--accent);margin-top:5px">Codex 隔离已启用</div>' : ''}
+              ${S.codex?.unavailable?.[p.id] ? '<div style="font-size:0.8em;color:var(--text-muted);margin-top:5px">' + esc(S.codex.unavailable[p.id]) + '</div>' : ''}
               ${skippedKeys ? `<div style="font-size:0.78em;color:var(--text-muted);margin-top:4px" title="检测到用户自定义 ${esc(skippedKeys.join(', '))}，全局切换已保留原值；如需覆盖请右侧单独锁定档案">保留用户自定义头</div>` : ""}
             </td>
             <td>
@@ -1567,6 +1583,23 @@
         });
         if (!r.ok) throw new Error((await r.json()).error || "保存失败");
         toast("Claude billing 兼容已" + (val ? "开启" : "关闭"));
+        load(true);
+      } catch (err) {
+        e.target.checked = !val;
+        toast(err.message || "保存失败", true);
+      }
+    };
+
+    $("#sw-codex-identity").onchange = async (e) => {
+      const val = e.target.checked;
+      if (isOfflinePreview) { S.codexIdentity = val; render(); return; }
+      try {
+        const r = await api("/config", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ codexIdentity: val })
+        });
+        if (!r.ok) throw new Error((await r.json()).error || "保存失败");
+        toast("Codex 多账号身份隔离已" + (val ? "开启" : "关闭"));
         load(true);
       } catch (err) {
         e.target.checked = !val;
