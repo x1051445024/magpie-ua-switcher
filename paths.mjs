@@ -68,6 +68,18 @@ export function providersPath(env = process.env, home = os.homedir) {
   return env?.UA_SWITCHER_PROVIDERS || path.join(magpieDir(env, home), "providers.json")
 }
 
+export function partnersPath(env = process.env, home = os.homedir) {
+  if (typeof env?.UA_SWITCHER_PARTNERS === "string" && env.UA_SWITCHER_PARTNERS) {
+    return env.UA_SWITCHER_PARTNERS
+  }
+  const xdgCache = env?.XDG_CACHE_HOME
+  if (typeof xdgCache === "string" && xdgCache && path.isAbsolute(xdgCache)) {
+    return path.join(xdgCache, "magpie", "partners.json")
+  }
+  const h = typeof home === "function" ? home() : home
+  return path.join(h, ".cache", "magpie", "partners.json")
+}
+
 export function besideConfig(suffix, env = process.env, home = os.homedir) {
   return configPath(env, home).replace(/\.json$/, "") + suffix
 }

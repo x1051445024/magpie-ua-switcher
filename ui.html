@@ -213,6 +213,39 @@
       font-size: 0.84em;
     }
 
+    .endpoint-fix {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border: 1px solid rgba(239, 68, 68, 0.32);
+      background: var(--danger-bg);
+      border-radius: var(--radius-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .endpoint-fix-title {
+      font-size: 0.8em;
+      font-weight: 600;
+      color: var(--danger);
+    }
+    .endpoint-fix-suggestions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .endpoint-fix-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .endpoint-fix-row input[type="text"] {
+      flex: 1 1 200px;
+      min-width: 160px;
+      font-size: 0.82em;
+      padding: 4px 8px;
+    }
+
     input[type="text"], select {
       background: var(--bg-input);
       border: 1px solid var(--border);
@@ -1169,6 +1202,7 @@
     // the server does not know yet; committing clears it and the truth takes over.
     let cpDraft = {};
     let pinDraft = {};
+    let restoreDraft = {};
 
     function applyDraft(base, draft) {
       const out = { ...(base || {}) };
@@ -1279,6 +1313,29 @@
         const override = (S.providerOverrides && S.providerOverrides[p.id]) || "";
         const modeVal = isExcluded ? "__exclude__" : (override || "__global__");
         const skippedKeys = (S.skippedUserHeaders && S.skippedUserHeaders[p.id]) || null;
+        const brokenList = (S.brokenEndpoints && S.brokenEndpoints[p.id]) || [];
+        const brokenHtml = brokenList.map((item) => {
+          const draftKey = p.id + ":" + item.field;
+          const suggestions = Array.isArray(item.suggestions) ? item.suggestions : [];
+          const val = Object.prototype.hasOwnProperty.call(restoreDraft, draftKey)
+            ? restoreDraft[draftKey]
+            : (suggestions[0]?.url || "");
+          const chipsHtml = suggestions.length
+            ? `<div class="endpoint-fix-suggestions">${suggestions.map((s) =>
+                `<button type="button" class="btn-sm btn-restore-suggest" data-provider="${esc(p.id)}" data-field="${esc(item.field)}" data-url="${esc(s.url)}" title="${esc(s.label || '')}">一键恢复: <span class="mono">${esc(s.url)}</span>${s.label ? ` <span style="opacity:0.75">(${esc(s.label)})</span>` : ""}</button>`
+              ).join("")}</div>`
+            : "";
+          return `
+            <div class="endpoint-fix">
+              <div class="endpoint-fix-title">检测到失效的本地转发地址（${item.field === "anthropic" ? "Anthropic" : "Responses"}）</div>
+              ${chipsHtml}
+              <div class="endpoint-fix-row">
+                <input type="text" class="mono restore-url-input" data-provider="${esc(p.id)}" data-field="${esc(item.field)}" value="${esc(val)}" placeholder="输入原始 https:// 端点地址">
+                <button type="button" class="btn-sm btn-primary btn-restore-endpoint" data-provider="${esc(p.id)}" data-field="${esc(item.field)}">恢复并保存</button>
+              </div>
+            </div>
+          `;
+        }).join("");
         return `
           <tr>
             <td>
@@ -1292,6 +1349,7 @@
               ${(S.codex?.providers || []).includes(p.id) ? '<div style="font-size:0.8em;color:var(--accent);margin-top:5px">Codex 隔离已启用</div>' : ''}
               ${S.codex?.unavailable?.[p.id] ? '<div style="font-size:0.8em;color:var(--text-muted);margin-top:5px">' + esc(S.codex.unavailable[p.id]) + '</div>' : ''}
               ${skippedKeys ? `<div style="font-size:0.78em;color:var(--text-muted);margin-top:4px" title="检测到用户自定义 ${esc(skippedKeys.join(', '))}，全局切换已保留原值；如需覆盖请右侧单独锁定档案">保留用户自定义头</div>` : ""}
+              ${brokenHtml}
             </td>
             <td>
               <select class="prov-route-sel" data-id="${esc(p.id)}" style="width:100%;max-width:230px">
@@ -1620,8 +1678,73 @@
       postRouting(next, "Provider " + sel.dataset.id + " 的路由策略已保存");
     });
 
+    async function restoreEndpoint(providerId, field, url) {
+      const cleanUrl = String(url || "").trim();
+      if (!cleanUrl) {
+        toast("请输入要恢复的原始端点地址", true);
+        return;
+      }
+      if (isOfflinePreview) {
+        toast("演示模式：端点恢复仅在真实 Magpie 插件环境下可用");
+        return;
+      }
+      routeBusy++;
+      updateRouteHint();
+      try {
+        const r = await api("/restore-endpoint", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ providerId, field, url: cleanUrl }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data.ok) throw new Error(data.error || "恢复失败");
+        delete restoreDraft[providerId + ":" + field];
+        toast("已恢复 " + providerId + " 的 " + field + " 地址");
+        routeRenderForced = true;
+        if (data.state) {
+          apply(data.state);
+        } else {
+          await load(true, true);
+        }
+      } catch (err) {
+        toast(err.message || "恢复失败", true);
+      } finally {
+        routeRenderForced = false;
+        routeBusy = Math.max(0, routeBusy - 1);
+        updateRouteHint();
+      }
+    }
+
+    $("#prov-tbody").addEventListener("input", (e) => {
+      const inp = e.target && e.target.closest ? e.target.closest(".restore-url-input") : null;
+      if (!inp) return;
+      restoreDraft[inp.dataset.provider + ":" + inp.dataset.field] = inp.value;
+    });
+
+    $("#prov-tbody").addEventListener("click", (e) => {
+      const suggestBtn = e.target && e.target.closest ? e.target.closest(".btn-restore-suggest") : null;
+      if (suggestBtn) {
+        restoreEndpoint(suggestBtn.dataset.provider, suggestBtn.dataset.field, suggestBtn.dataset.url);
+        return;
+      }
+      const saveBtn = e.target && e.target.closest ? e.target.closest(".btn-restore-endpoint") : null;
+      if (saveBtn) {
+        const box = saveBtn.closest(".endpoint-fix");
+        const inp = box ? box.querySelector(".restore-url-input") : null;
+        restoreEndpoint(saveBtn.dataset.provider, saveBtn.dataset.field, inp ? inp.value : "");
+      }
+    });
+
+    $("#prov-tbody").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const inp = e.target && e.target.closest ? e.target.closest(".restore-url-input") : null;
+      if (!inp) return;
+      e.preventDefault();
+      restoreEndpoint(inp.dataset.provider, inp.dataset.field, inp.value);
+    });
+
     $("#prov-tbody").addEventListener("focusin", (e) => {
-      if (e.target && e.target.classList && e.target.classList.contains("prov-route-sel")) updateRouteHint();
+      if (e.target && e.target.classList && (e.target.classList.contains("prov-route-sel") || e.target.classList.contains("restore-url-input"))) updateRouteHint();
     });
     $("#prov-tbody").addEventListener("focusout", () => setTimeout(updateRouteHint, 0));
 

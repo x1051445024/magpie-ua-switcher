@@ -32,6 +32,7 @@ import {
   besideConfig,
   configPath,
   magpieDir,
+  partnersPath,
   providersPath,
   useMagpieDir,
   versionsPath,
@@ -72,10 +73,13 @@ const PKG_VERSION = typeof PKG_META.version === "string" && PKG_META.version ? P
 let CONFIG_PATH = configPath()
 let PROVIDERS_PATH = providersPath()
 let VERSIONS_PATH = versionsPath()
+let PARTNERS_PATH = partnersPath()
 
 let cache = { stamp: "", cfg: null }
 let versionsCache = { mtime: -1, data: null }
-let providersUiCache = { mtime: -1, list: null, error: null } // read-only once cached
+let providersUiCache = { stamp: "", list: null, error: null } // read-only once cached
+let partnersCache = { stamp: "", byId: Object.create(null) }
+let brokenEndpoints = Object.create(null)
 let lastAppliedStamp = ""
 let lastProvidersStamp = ""
 let lastBillingSettingsStamp = ""
@@ -85,13 +89,17 @@ function refreshPaths() {
   const nextCfg = configPath()
   const nextProv = providersPath()
   const nextVer = versionsPath()
-  if (nextCfg !== CONFIG_PATH || nextProv !== PROVIDERS_PATH || nextVer !== VERSIONS_PATH) {
+  const nextPart = partnersPath()
+  if (nextCfg !== CONFIG_PATH || nextProv !== PROVIDERS_PATH || nextVer !== VERSIONS_PATH || nextPart !== PARTNERS_PATH) {
     CONFIG_PATH = nextCfg
     PROVIDERS_PATH = nextProv
     VERSIONS_PATH = nextVer
+    PARTNERS_PATH = nextPart
     cache = { stamp: "", cfg: DEFAULTS }
     versionsCache = { mtime: -1, data: null }
-    providersUiCache = { mtime: -1, list: null, error: null }
+    providersUiCache = { stamp: "", list: null, error: null }
+    partnersCache = { stamp: "", byId: Object.create(null) }
+    brokenEndpoints = Object.create(null)
     resetUserIdMemo() // the identity file moved with the config folder
     lastAppliedStamp = ""
     lastProvidersStamp = ""
@@ -325,6 +333,7 @@ const DEFAULTS = {
   codexIdentity: false,
   appliedCodex: {},
   codexOrigins: {},
+  providerOrigins: {},
   autoVersions: true,
   updateEveryHours: 24,
   registry: null, // extra npm registry tried first, e.g. https://registry.npmmirror.com
@@ -405,6 +414,192 @@ function recordOrigin(map, token, providerId, before, validator) {
   }
 }
 
+const MAX_PROVIDER_ORIGINS = 128
+
+function cleanProviderOrigins(raw) {
+  const out = Object.create(null)
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out
+  const entries = []
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!id || !entry || typeof entry !== "object" || Array.isArray(entry)) continue
+    const clean = {}
+    if (typeof entry.anthropic === "string" && validBillingTarget(entry.anthropic)) clean.anthropic = entry.anthropic
+    if (typeof entry.responses === "string" && validCodexTarget(entry.responses)) clean.responses = entry.responses
+    if (Object.keys(clean).length) entries.push([id, clean])
+  }
+  const kept = entries.length > MAX_PROVIDER_ORIGINS ? entries.slice(-MAX_PROVIDER_ORIGINS) : entries
+  for (const [k, v] of kept) out[k] = v
+  return out
+}
+
+function recordProviderOrigin(map, providerId, field, url, validator) {
+  if (!providerId || (field !== "anthropic" && field !== "responses")) return
+  if (typeof url !== "string" || !validator(url)) return
+  const prev = Object.hasOwn(map, providerId) && map[providerId] && typeof map[providerId] === "object" ? map[providerId] : {}
+  const next = { ...prev, [field]: url }
+  delete map[providerId]
+  map[providerId] = next
+  const keys = Object.keys(map)
+  while (keys.length > MAX_PROVIDER_ORIGINS) {
+    delete map[keys.shift()]
+  }
+}
+
+const BUILTIN_PRESET_DEFAULTS = {
+  anthropic: { anthropic: "https://api.anthropic.com" },
+  openai: { responses: "https://api.openai.com/v1" },
+  deepseek: { anthropic: "https://api.deepseek.com/anthropic" },
+  "kimi-code": { anthropic: "https://api.kimi.ai/coding" },
+  "kimi-code-cn": { anthropic: "https://api.kimi.com/coding" },
+  moonshot: { anthropic: "https://api.moonshot.ai/anthropic" },
+  "moonshot-cn": { anthropic: "https://api.moonshot.cn/anthropic" },
+}
+
+function loadPartners() {
+  refreshPaths()
+  const stamp = fileStamp(PARTNERS_PATH)
+  if (!stamp) {
+    partnersCache = { stamp: "", byId: Object.create(null) }
+    return partnersCache.byId
+  }
+  if (stamp === partnersCache.stamp) return partnersCache.byId
+  const byId = Object.create(null)
+  try {
+    const doc = JSON.parse(fs.readFileSync(PARTNERS_PATH, "utf8"))
+    if (doc?.seen && typeof doc.seen === "object" && !Array.isArray(doc.seen)) {
+      for (const [id, entry] of Object.entries(doc.seen)) {
+        if (id && entry && typeof entry === "object" && !Array.isArray(entry)) byId[id] = entry
+      }
+    }
+    if (Array.isArray(doc?.partners)) {
+      for (const entry of doc.partners) {
+        if (entry && typeof entry === "object" && typeof entry.id === "string" && entry.id) {
+          byId[entry.id] = Object.hasOwn(byId, entry.id) ? { ...byId[entry.id], ...entry } : entry
+        }
+      }
+    }
+  } catch {}
+  partnersCache = { stamp, byId }
+  return byId
+}
+
+function isNonLoopbackEndpoint(u) {
+  return typeof u === "string" && u.trim() !== "" && extractBillingToken(u) === null && extractCodexToken(u) === null
+}
+
+function resolvePresetDefault(p, field, validator) {
+  const empty = { url: null, source: null, label: null, candidates: [] }
+  if (!p || typeof p.preset !== "string") return empty
+  const presetId = p.preset.trim()
+  if (!presetId) return empty
+
+  const partner = loadPartners()[presetId]
+  if (partner && typeof partner === "object") {
+    if (Array.isArray(partner.regions) && partner.regions.length > 0) {
+      const regions = partner.regions.filter((r) => r && typeof r === "object")
+      const matchers = [
+        () => (typeof p.region === "string" && p.region ? regions.filter((r) => r.id === p.region) : []),
+        () => (typeof p.catalog === "string" && p.catalog ? regions.filter((r) => r.catalog === p.catalog) : []),
+        () => (typeof p.website === "string" && p.website ? regions.filter((r) => r.website === p.website) : []),
+        () => (typeof p.siteHost === "string" && p.siteHost ? regions.filter((r) => r.siteHost === p.siteHost) : []),
+        () =>
+          isNonLoopbackEndpoint(p.chat)
+            ? regions.filter((r) => typeof r.chat === "string" && r.chat.trim() === p.chat.trim())
+            : [],
+        () =>
+          field !== "responses" && isNonLoopbackEndpoint(p.responses)
+            ? regions.filter((r) => typeof r.responses === "string" && r.responses.trim() === p.responses.trim())
+            : [],
+        () =>
+          field !== "anthropic" && isNonLoopbackEndpoint(p.anthropic)
+            ? regions.filter((r) => typeof r.anthropic === "string" && r.anthropic.trim() === p.anthropic.trim())
+            : [],
+      ]
+      for (const matchFn of matchers) {
+        const hits = matchFn()
+        if (hits.length === 1 && typeof hits[0][field] === "string" && validator(hits[0][field])) {
+          return { url: hits[0][field], source: "partner", label: "Magpie 合作站点默认", candidates: [] }
+        }
+      }
+      const seenUrls = new Set()
+      const candidates = []
+      for (const r of regions) {
+        const u = typeof r[field] === "string" ? r[field].trim() : ""
+        if (!u || !validator(u) || seenUrls.has(u)) continue
+        seenUrls.add(u)
+        const regionName = typeof r.name === "string" && r.name.trim() ? r.name.trim() : typeof r.id === "string" ? r.id : ""
+        candidates.push({
+          url: u,
+          source: "partner",
+          label: regionName ? `Magpie 合作站点默认 (${regionName})` : "Magpie 合作站点默认",
+        })
+      }
+      if (candidates.length === 1) {
+        return { url: candidates[0].url, source: "partner", label: "Magpie 合作站点默认", candidates: [] }
+      }
+      if (candidates.length > 1) {
+        return { url: null, source: null, label: null, candidates }
+      }
+    } else if (typeof partner[field] === "string" && validator(partner[field])) {
+      return { url: partner[field], source: "partner", label: "Magpie 合作站点默认", candidates: [] }
+    }
+  }
+
+  const builtinUrl = BUILTIN_PRESET_DEFAULTS[presetId]?.[field]
+  if (typeof builtinUrl === "string" && validator(builtinUrl)) {
+    return { url: builtinUrl, source: "preset", label: "Magpie 内置站点默认", candidates: [] }
+  }
+  return empty
+}
+
+function deriveSiblingSuggestions(p, field) {
+  const out = []
+  const seen = new Set()
+  if (!p || typeof p !== "object") return out
+  const add = (cand, label) => {
+    if (typeof cand !== "string" || !cand || seen.has(cand)) return
+    seen.add(cand)
+    out.push({ url: cand, source: "sibling", label })
+  }
+  if (field === "anthropic") {
+    for (const raw of [p.responses, p.chat]) {
+      if (!isNonLoopbackEndpoint(raw)) continue
+      try {
+        const u = new URL(raw.trim())
+        let cleanPath = u.pathname.replace(/(?:\/v1\/responses|\/v1\/chat\/completions|\/responses|\/chat\/completions|\/v1)\/?$/i, "")
+        cleanPath = cleanPath.replace(/\/+$/, "")
+        const cand = `${u.origin}${cleanPath}${u.search}`
+        if (validBillingTarget(cand)) add(cand, "同站点 responses/chat 推测")
+      } catch {}
+    }
+  } else if (field === "responses") {
+    for (const raw of [p.chat, p.anthropic]) {
+      if (!isNonLoopbackEndpoint(raw)) continue
+      try {
+        const u = new URL(raw.trim())
+        let cleanPath = u.pathname.replace(/(?:\/chat\/completions|\/messages)\/?$/i, "").replace(/\/+$/, "")
+        if (!/\/v1$/i.test(cleanPath)) cleanPath += "/v1"
+        const cand = `${u.origin}${cleanPath}${u.search}`
+        if (validCodexTarget(cand)) add(cand, "同站点 chat/anthropic 推测")
+      } catch {}
+    }
+  }
+  return out
+}
+
+function mergeSuggestions(...lists) {
+  const out = []
+  const seen = new Set()
+  for (const list of lists) {
+    for (const item of list || []) {
+      if (!item || typeof item.url !== "string" || !item.url || seen.has(item.url)) continue
+      seen.add(item.url)
+      out.push(item)
+    }
+  }
+  return out
+}
+
 function fileStamp(p) {
   try {
     const st = fs.statSync(p)
@@ -450,6 +645,7 @@ function normalize(raw) {
   c.codexIdentity = c.codexIdentity === true
   c.appliedCodex = c.appliedCodex && typeof c.appliedCodex === "object" && !Array.isArray(c.appliedCodex) ? c.appliedCodex : {}
   c.codexOrigins = cleanOrigins(c.codexOrigins, validCodexTarget)
+  c.providerOrigins = cleanProviderOrigins(c.providerOrigins)
   return c
 }
 
@@ -867,6 +1063,7 @@ function providersApply(cfg, opts = {}) {
     const billingOrigins = Object.assign(Object.create(null), cfg.billingOrigins)
     const appliedCodex = Object.assign(Object.create(null), cfg.appliedCodex)
     const codexOrigins = Object.assign(Object.create(null), cfg.codexOrigins)
+    const providerOrigins = cleanProviderOrigins(cfg.providerOrigins)
     const ownsServer = server && typeof server === "object"
     if (ownsServer) {
       const present = new Set(json.providers.filter((p) => p && typeof p.id === "string").map((p) => p.id))
@@ -877,6 +1074,7 @@ function providersApply(cfg, opts = {}) {
     const nextBillingStatus = { providers: [], unavailable: Object.create(null) }
     const activeCodexTokens = new Set()
     const nextCodexStatus = { providers: [], unavailable: Object.create(null) }
+    const nextBrokenEndpoints = Object.create(null)
     let globalDirect = false
     const settingsPath = path.join(path.dirname(PROVIDERS_PATH), "settings.json")
     try { globalDirect = JSON.parse(fs.readFileSync(settingsPath, "utf8")).proxy === "direct" } catch {}
@@ -1026,6 +1224,9 @@ function providersApply(cfg, opts = {}) {
       if (ownsServer || preserveRouting) {
         const record = appliedBilling[p.id]
         const currentBillingToken = extractBillingToken(p.anthropic)
+        if (currentBillingToken === null && typeof p.anthropic === "string" && validBillingTarget(p.anthropic)) {
+          recordProviderOrigin(providerOrigins, p.id, "anthropic", p.anthropic, validBillingTarget)
+        }
         const recordMatches =
           Boolean(record && validBillingTarget(record.before)) &&
           (p.anthropic === record.value ||
@@ -1035,8 +1236,25 @@ function providersApply(cfg, opts = {}) {
             ? billingOrigins[currentBillingToken]
             : null
         const recoveredBilling = Boolean(originEntry && originEntry.providerId === p.id && validBillingTarget(originEntry.before))
-        const oursBilling = recordMatches || recoveredBilling
-        const billingBefore = recordMatches ? record.before : recoveredBilling ? originEntry.before : null
+        const provOriginBilling =
+          !recordMatches &&
+          !recoveredBilling &&
+          currentBillingToken !== null &&
+          typeof providerOrigins[p.id]?.anthropic === "string" &&
+          validBillingTarget(providerOrigins[p.id].anthropic)
+            ? providerOrigins[p.id].anthropic
+            : null
+        const presetBillingRes =
+          !recordMatches && !recoveredBilling && !provOriginBilling && currentBillingToken !== null
+            ? resolvePresetDefault(p, "anthropic", validBillingTarget)
+            : null
+        const presetBillingUrl = presetBillingRes?.url ?? null
+        const oursBilling = recordMatches || recoveredBilling || Boolean(provOriginBilling) || Boolean(presetBillingUrl)
+        const billingBefore = recordMatches
+          ? record.before
+          : recoveredBilling
+            ? originEntry.before
+            : provOriginBilling || presetBillingUrl || null
         const billingTokenHint = recordMatches
           ? typeof record.token === "string"
             ? record.token
@@ -1049,12 +1267,18 @@ function providersApply(cfg, opts = {}) {
           if (currentBillingToken && currentBillingToken !== billingTokenHint) {
             recordOrigin(billingOrigins, currentBillingToken, p.id, billingBefore, validBillingTarget)
           }
+          recordProviderOrigin(providerOrigins, p.id, "anthropic", billingBefore, validBillingTarget)
+          if (provOriginBilling) {
+            note(`${p.id}: recovered original Anthropic endpoint from provider history (${billingBefore})`)
+          } else if (presetBillingUrl) {
+            note(`${p.id}: recovered original Anthropic endpoint from ${presetBillingRes.label} (${billingBefore})`)
+          }
         }
         const target = oursBilling ? billingBefore : p.anthropic
         const ua = Object.entries(headers).find(([k]) => k.toLowerCase() === "user-agent")?.[1] ?? ""
         const wanted = !preserveRouting && ownsServer && cfg.claudeBilling && CLAUDE_CODE_PROFILES.has(name) && /^claude-cli\/\d+\.\d+\.\d+(?=[\s+-]|$)/i.test(ua) && messagesWire(p) && typeof target === "string" && target.length > 0
         let reason = wanted ? billingUnavailable(p, globalDirect) : null
-        if (wanted && !validBillingTarget(target)) reason = "无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址"
+        if (wanted && !validBillingTarget(target)) reason = "无效的上游地址或原地址记录缺失；可在下方直接恢复原始 Anthropic 地址"
         if (wanted && !reason) {
           const anthropicForm = resolveForm(profiles[name], "anthropic")
           const token = billingTransport.register(target, billingTokenHint, anthropicForm?.headers ?? null)
@@ -1067,13 +1291,26 @@ function providersApply(cfg, opts = {}) {
         } else {
           if (oursBilling) { p.anthropic = billingBefore; changed = true }
           else if (!wanted && !preserveRouting && currentBillingToken !== null && !reason) {
-            reason = "检测到失效的本地转发地址且原地址记录缺失；请先在 Magpie 中恢复原始 Anthropic 地址"
+            reason = "检测到失效的本地转发地址且原地址记录缺失；可在下方直接恢复原始 Anthropic 地址"
           }
           delete appliedBilling[p.id]
           if (reason) nextBillingStatus.unavailable[p.id] = reason
         }
+        if (!oursBilling && currentBillingToken !== null) {
+          const suggestions = mergeSuggestions(presetBillingRes?.candidates, deriveSiblingSuggestions(p, "anthropic"))
+          ;(nextBrokenEndpoints[p.id] ??= []).push({
+            field: "anthropic",
+            current: p.anthropic,
+            preset: typeof p.preset === "string" && p.preset.trim() ? p.preset.trim() : null,
+            suggestions,
+          })
+        }
+
         const codexRecord = appliedCodex[p.id]
         const currentCodexToken = extractCodexToken(p.responses)
+        if (currentCodexToken === null && typeof p.responses === "string" && validCodexTarget(p.responses)) {
+          recordProviderOrigin(providerOrigins, p.id, "responses", p.responses, validCodexTarget)
+        }
         const codexRecordMatches =
           Boolean(codexRecord && validCodexTarget(codexRecord.before)) &&
           (p.responses === codexRecord.value ||
@@ -1083,8 +1320,25 @@ function providersApply(cfg, opts = {}) {
             ? codexOrigins[currentCodexToken]
             : null
         const recoveredCodex = Boolean(codexOriginEntry && codexOriginEntry.providerId === p.id && validCodexTarget(codexOriginEntry.before))
-        const oursCodexUrl = codexRecordMatches || recoveredCodex
-        const codexBefore = codexRecordMatches ? codexRecord.before : recoveredCodex ? codexOriginEntry.before : null
+        const provOriginCodex =
+          !codexRecordMatches &&
+          !recoveredCodex &&
+          currentCodexToken !== null &&
+          typeof providerOrigins[p.id]?.responses === "string" &&
+          validCodexTarget(providerOrigins[p.id].responses)
+            ? providerOrigins[p.id].responses
+            : null
+        const presetCodexRes =
+          !codexRecordMatches && !recoveredCodex && !provOriginCodex && currentCodexToken !== null
+            ? resolvePresetDefault(p, "responses", validCodexTarget)
+            : null
+        const presetCodexUrl = presetCodexRes?.url ?? null
+        const oursCodexUrl = codexRecordMatches || recoveredCodex || Boolean(provOriginCodex) || Boolean(presetCodexUrl)
+        const codexBefore = codexRecordMatches
+          ? codexRecord.before
+          : recoveredCodex
+            ? codexOriginEntry.before
+            : provOriginCodex || presetCodexUrl || null
         const codexTokenHint = codexRecordMatches
           ? typeof codexRecord.token === "string"
             ? codexRecord.token
@@ -1097,11 +1351,17 @@ function providersApply(cfg, opts = {}) {
           if (currentCodexToken && currentCodexToken !== codexTokenHint) {
             recordOrigin(codexOrigins, currentCodexToken, p.id, codexBefore, validCodexTarget)
           }
+          recordProviderOrigin(providerOrigins, p.id, "responses", codexBefore, validCodexTarget)
+          if (provOriginCodex) {
+            note(`${p.id}: recovered original Responses endpoint from provider history (${codexBefore})`)
+          } else if (presetCodexUrl) {
+            note(`${p.id}: recovered original Responses endpoint from ${presetCodexRes.label} (${codexBefore})`)
+          }
         }
         const codexTarget = oursCodexUrl ? codexBefore : p.responses
         const codexWanted = !preserveRouting && ownsServer && cfg.codexIdentity && CODEX_METADATA_PROFILES.has(name) && /^codex_cli_rs\//i.test(ua) && responsesWire(p) && typeof codexTarget === "string" && codexTarget.length > 0
         let codexReason = codexWanted ? billingUnavailable(p, globalDirect) : null
-        if (codexWanted && !validCodexTarget(codexTarget)) codexReason = "无效的上游地址或原地址记录缺失；请先在 Magpie 中恢复原始 Responses 地址"
+        if (codexWanted && !validCodexTarget(codexTarget)) codexReason = "无效的上游地址或原地址记录缺失；可在下方直接恢复原始 Responses 地址"
         if (codexWanted && !codexReason) {
           const token = codexTransport.register(codexTarget, codexTokenHint, {
             providerId: p.id,
@@ -1118,10 +1378,19 @@ function providersApply(cfg, opts = {}) {
         } else {
           if (oursCodexUrl) { p.responses = codexBefore; changed = true }
           else if (!codexWanted && !preserveRouting && currentCodexToken !== null && !codexReason) {
-            codexReason = "检测到失效的本地转发地址且原地址记录缺失；请先在 Magpie 中恢复原始 Responses 地址"
+            codexReason = "检测到失效的本地转发地址且原地址记录缺失；可在下方直接恢复原始 Responses 地址"
           }
           delete appliedCodex[p.id]
           if (codexReason) nextCodexStatus.unavailable[p.id] = codexReason
+        }
+        if (!oursCodexUrl && currentCodexToken !== null) {
+          const suggestions = mergeSuggestions(presetCodexRes?.candidates, deriveSiblingSuggestions(p, "responses"))
+          ;(nextBrokenEndpoints[p.id] ??= []).push({
+            field: "responses",
+            current: p.responses,
+            preset: typeof p.preset === "string" && p.preset.trim() ? p.preset.trim() : null,
+            suggestions,
+          })
         }
       }
     }
@@ -1159,8 +1428,9 @@ function providersApply(cfg, opts = {}) {
       JSON.stringify(appliedBilling) !== JSON.stringify(cfg.appliedBilling ?? {}) ||
       JSON.stringify(billingOrigins) !== JSON.stringify(cfg.billingOrigins ?? {}) ||
       JSON.stringify(appliedCodex) !== JSON.stringify(cfg.appliedCodex ?? {}) ||
-      JSON.stringify(codexOrigins) !== JSON.stringify(cfg.codexOrigins ?? {})
-    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling, billingOrigins, appliedCodex, codexOrigins })
+      JSON.stringify(codexOrigins) !== JSON.stringify(cfg.codexOrigins ?? {}) ||
+      JSON.stringify(providerOrigins) !== JSON.stringify(cfg.providerOrigins ?? {})
+    if (ledgersChanged) saveCfg({ applied, appliedHeaders, appliedMeta, appliedBilling, billingOrigins, appliedCodex, codexOrigins, providerOrigins })
     if (ownsServer || preserveRouting) {
       billingTransport.retireExcept(activeBillingTokens)
       nextBillingStatus.providers.sort()
@@ -1168,6 +1438,7 @@ function providersApply(cfg, opts = {}) {
       codexTransport.retireExcept(activeCodexTokens)
       nextCodexStatus.providers.sort()
       codexStatus = nextCodexStatus
+      brokenEndpoints = nextBrokenEndpoints
     }
     lastAppliedStamp = cache.stamp
     lastProvidersStamp = fileStamp(PROVIDERS_PATH)
@@ -1400,12 +1671,9 @@ function providersForUi() {
   refreshPaths()
   // The page polls /state every 3s and this was the only part of that call that
   // re-read a file every time; the config, the npm cache and the ASAR probe all
-  // key off mtime already. Treat providers.json the same way.
-  let st = null
-  try {
-    st = fs.statSync(PROVIDERS_PATH)
-  } catch {}
-  if (st && st.mtimeMs === providersUiCache.mtime && providersUiCache.list) {
+  // key off stamp already. Treat providers.json the same way.
+  const stamp = fileStamp(PROVIDERS_PATH)
+  if (stamp && stamp === providersUiCache.stamp && providersUiCache.list) {
     return { list: providersUiCache.list, error: providersUiCache.error }
   }
   const out = [{ id: "zcode", name: "ZCode（插件 provider）", off: false, wire: "anthropic" }]
@@ -1421,7 +1689,7 @@ function providersForUi() {
     note(`cannot read ${PROVIDERS_PATH}: ${error}`, "warn")
   }
   // a file we could not stat is not cached: the next call tries again
-  providersUiCache = st ? { mtime: st.mtimeMs, list: out, error } : { mtime: -1, list: null, error: null }
+  providersUiCache = stamp ? { stamp, list: out, error } : { stamp: "", list: null, error: null }
   return { list: out, error }
 }
 
@@ -1465,6 +1733,9 @@ function state() {
     billing: { ...billingStatus, via: "loopback", maxBodyMiB: 64 },
     codexIdentity: cfg.codexIdentity,
     codex: { ...codexStatus, via: "loopback", maxBodyMiB: 64 },
+    brokenEndpoints: Object.fromEntries(
+      Object.entries(brokenEndpoints).map(([id, items]) => [id, items.map((item) => ({ ...item, suggestions: [...item.suggestions] }))]),
+    ),
     metadata: {
       via: "extraBody",
       profiles: [...CLAUDE_CODE_PROFILES, ...CODEX_METADATA_PROFILES],
@@ -1728,6 +1999,62 @@ async function handleUI(req, url, embedded) {
     } catch {}
     return json({ ok: true, state: state() })
   }
+  if (url.pathname === "/restore-endpoint") {
+    const bad = requireJsonPost(req)
+    if (bad) return bad
+    let body
+    try {
+      body = await req.json()
+    } catch {
+      return json({ ok: false, error: "请求体不是合法 JSON" }, 400)
+    }
+    const providerId = typeof body?.providerId === "string" ? body.providerId.trim() : ""
+    const field = body?.field === "anthropic" || body?.field === "responses" ? body.field : ""
+    const nextUrl = typeof body?.url === "string" ? body.url.trim() : ""
+    if (!providerId) return json({ ok: false, error: "缺少 providerId" }, 400)
+    if (!field) return json({ ok: false, error: "field 必须是 anthropic 或 responses" }, 400)
+    const validator = field === "anthropic" ? validBillingTarget : validCodexTarget
+    if (!validator(nextUrl)) {
+      return json({ ok: false, error: "请输入有效的 http:// 或 https:// 原始端点地址（不能是本地转发地址）" }, 400)
+    }
+    refreshPaths()
+    let doc
+    try {
+      doc = JSON.parse(fs.readFileSync(PROVIDERS_PATH, "utf8"))
+    } catch (e) {
+      return json({ ok: false, error: `无法读取 providers.json: ${e?.message ?? e}` }, 404)
+    }
+    if (!doc || !Array.isArray(doc.providers)) {
+      return json({ ok: false, error: "providers.json 格式无效" }, 400)
+    }
+    const prov = doc.providers.find((p) => p && typeof p === "object" && p.id === providerId)
+    if (!prov) return json({ ok: false, error: `未找到供应商：${providerId}` }, 404)
+    prov[field] = nextUrl
+    try {
+      safeWriteJsonSync(PROVIDERS_PATH, doc)
+    } catch (e) {
+      return json({ ok: false, error: `写入 providers.json 失败: ${e?.message ?? e}` }, 500)
+    }
+    const prevCfg = loadCfg()
+    const providerOrigins = cleanProviderOrigins(prevCfg.providerOrigins)
+    recordProviderOrigin(providerOrigins, providerId, field, nextUrl, validator)
+    const patch = { providerOrigins }
+    if (field === "anthropic") {
+      const appliedBilling = Object.assign(Object.create(null), prevCfg.appliedBilling)
+      delete appliedBilling[providerId]
+      patch.appliedBilling = appliedBilling
+    } else {
+      const appliedCodex = Object.assign(Object.create(null), prevCfg.appliedCodex)
+      delete appliedCodex[providerId]
+      patch.appliedCodex = appliedCodex
+    }
+    const cfg = saveCfg(patch)
+    note(`${providerId}: manually restored ${field} endpoint to ${nextUrl}`)
+    try {
+      providersApply(cfg)
+    } catch {}
+    return json({ ok: true, state: state() })
+  }
   const m = url.pathname.match(/^\/set\/([A-Za-z0-9._-]+)$/)
   if (m) {
     const bad = requireJsonPost(req)
@@ -1849,6 +2176,8 @@ function startServer() {
       !Object.keys(cfg.appliedCodex).length &&
       !Object.keys(cfg.billingOrigins).length &&
       !Object.keys(cfg.codexOrigins).length &&
+      !Object.keys(cfg.providerOrigins || {}).length &&
+      !Object.keys(brokenEndpoints).length &&
       cfg.profile !== "codex" &&
       !Object.values(cfg.providerOverrides || {}).includes("codex")
     ) return
@@ -2038,6 +2367,8 @@ export const _internal = {
   persistedPagePort,
   isSameOriginRequest,
   embeddedFrameAncestors,
+  resolvePresetDefault,
+  deriveSiblingSuggestions,
 }
 
 export default { id: "ua-switcher", server: UASwitcherPlugin }

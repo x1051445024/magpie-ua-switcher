@@ -1101,15 +1101,32 @@ writeProviders((ps) => {
     await postCfg({ codexIdentity: false })
     eq("manual external responses URL wins over codexOrigins", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex-manual`)
 
-    // Orphaned unknown /_ua_codex/<48-hex> surfaces unavailable even when codexIdentity=false
+    // Orphaned unknown /_ua_codex/<48-hex>: providerOrigins heals known provider; truly unseen provider surfaces unavailable + brokenEndpoints
     const orphanCodexUrl = `http://127.0.0.1:3426/_ua_codex/${"b".repeat(48)}`
     writeProviders((ps) => {
       ps.find((p) => p.id === "sc-acc-2").responses = orphanCodexUrl
+      ps.push({
+        id: "sc-orphan-codex",
+        responses: orphanCodexUrl,
+        chat: "https://codex-relay.example/v1/chat/completions",
+        baseAPI: "responses",
+      })
     })
     await postCfg({ codexIdentity: false })
+    eq("providerOrigins auto-heals sc-acc-2 codex loopback", providerOf("sc-acc-2")?.responses, `http://127.0.0.1:${upstreamMock.port}/codex-manual`)
     const stOrphanCodex = await (await fetch(`${base}/state`)).json()
-    eq("orphaned codex loopback surfaces warning when codexIdentity=false", typeof stOrphanCodex.codex?.unavailable?.["sc-acc-2"], "string")
+    eq("orphaned codex loopback surfaces warning when codexIdentity=false", typeof stOrphanCodex.codex?.unavailable?.["sc-orphan-codex"], "string")
+    eq("brokenEndpoints exposes codex sibling suggestion", stOrphanCodex.brokenEndpoints?.["sc-orphan-codex"]?.[0]?.suggestions?.map((s) => s.url), ["https://codex-relay.example/v1"])
+    const restoreCodexRes = await fetch(`${base}/restore-endpoint`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providerId: "sc-orphan-codex", field: "responses", url: "https://codex-relay.example/v1" }),
+    })
+    eq("POST /restore-endpoint restores codex endpoint", restoreCodexRes.status, 200)
+    eq("restored codex endpoint written to providers.json", providerOf("sc-orphan-codex")?.responses, "https://codex-relay.example/v1")
     writeProviders((ps) => {
+      const idx = ps.findIndex((p) => p.id === "sc-orphan-codex")
+      if (idx >= 0) ps.splice(idx, 1)
       ps.find((p) => p.id === "sc-acc-2").responses = `http://127.0.0.1:${upstreamMock.port}/codex`
     })
 

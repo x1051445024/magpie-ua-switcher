@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.9.9 - 2026-12-05
+
+**自动与一键恢复 Magpie 供应商默认端点（Issue #8 后续优化） / Automatic and one-click provider default endpoint recovery (Issue #8 follow-up)**
+
+### 中文
+
+- 响应 [issue #8](https://github.com/x1051445024/magpie-ua-switcher/issues/8#issuecomment-7439907910) 反馈（Magpie 内置预设/合作站点在原生 UI 中不提供端点编辑，过去丢失原地址后只能删掉重加）：
+  - **历史真实端点持久化（`providerOrigins`）**：插件每次扫描到健康的非回环 `anthropic` / `responses` 端点时自动记录 `{ providerId -> { anthropic, responses } }`（最多 128 条）。即使旧版遗留或配置重置导致 `appliedBilling` / `billingOrigins` 丢失，插件仍可自动恢复原地址。
+  - **Magpie 合作站点与内置预设自动恢复**：新增 `paths.mjs` `partnersPath()` 读取本机 `~/.cache/magpie/partners.json`（含 `partners` 与 `seen` 缓存）并结合内置预设端点表（`anthropic` / `openai` / `deepseek` / `kimi-code` / `kimi-code-cn` / `moonshot` / `moonshot-cn`）。当 `preset` 唯一确定默认地址时直接自动修复；多区域存在歧义时提供候选列表。
+  - **插件控制页一键恢复与手动补全**：新增 `POST /restore-endpoint` 接口与 `state.brokenEndpoints`，在 `ui.html` 对应供应商行内直接展示候选建议（含合作站点区域候选及同站点 `chat` / `responses` 推测）与输入框，无需删除重加或手改 `providers.json` 即可一键恢复并立即生效。
+- 验证：在 `selftest-claude-billing.mjs`（72 项）、`selftest-page.mjs`（31 项）与 `selftest.mjs` 中新增 `providerOrigins`、`partners.json`、内置预设、多区域候选、同站点推测与 `/restore-endpoint` 回归用例，全部 6 组隔离自检及前端脚本语法检查均通过。
+
+### English
+
+- Addressed the follow-up feedback in [issue #8](https://github.com/x1051445024/magpie-ua-switcher/issues/8#issuecomment-7439907910) (Magpie built-in preset/partner providers do not expose endpoint editing in Magpie's UI, forcing users to delete and re-add them if a loopback URL becomes orphaned):
+  - **Per-provider origin history (`providerOrigins`)**: persistently remembers up to 128 healthy non-loopback `anthropic` and `responses` endpoints per provider ID so orphaned loopback URLs auto-recover even if `appliedBilling` / `billingOrigins` were lost.
+  - **Magpie partner & built-in preset auto-recovery**: added `partnersPath()` in `paths.mjs` to read Magpie's `partners.json` (`partners` + `seen` cache) alongside built-in preset defaults (`anthropic`, `openai`, `deepseek`, `kimi-code`, `kimi-code-cn`, `moonshot`, `moonshot-cn`). Unambiguous defaults heal automatically; multi-region presets surface region candidates.
+  - **One-click UI recovery (`POST /restore-endpoint`)**: exposed `brokenEndpoints` in `/state` with partner/preset candidates and sibling `chat`/`responses` suggestions, rendered inline inside the affected provider row in `ui.html` so users can recover or enter the upstream URL with one click without deleting the provider.
+- Validation: added regression cases in `selftest-claude-billing.mjs` (72 checks), `selftest-page.mjs` (31 checks), and `selftest.mjs`; all 6 isolated selftest suites and the `ui.html` script syntax check passed.
+
 ## 1.9.8 - 2026-12-05
 
 **修复插件重载竞态与本地转发原地址恢复机制（Issue #8） / Fix reload restore race and loopback transport origin recovery (Issue #8)**

@@ -8,10 +8,35 @@ import { createHash } from "node:crypto"
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ua-billing-test-"))
 const cfgPath = path.join(root, "ua-switcher.json")
 const provPath = path.join(root, "providers.json")
+const partnersFile = path.join(root, "partners.json")
 process.env.UA_SWITCHER_CONFIG = cfgPath
 process.env.UA_SWITCHER_PROVIDERS = provPath
+process.env.UA_SWITCHER_PARTNERS = partnersFile
 fs.writeFileSync(cfgPath, JSON.stringify({ profile: "claude-code", port: 0, autoVersions: false }))
 fs.writeFileSync(path.join(root, "plugins.json"), JSON.stringify({ plugins: [] }))
+fs.writeFileSync(partnersFile, JSON.stringify({
+  partners: [
+    {
+      id: "wandapi",
+      anthropic: "https://wandapi.example/anthropic",
+      responses: "https://wandapi.example/v1",
+      chat: "https://wandapi.example/v1/chat/completions",
+    },
+    {
+      id: "kimi",
+      regions: [
+        { id: "intl", name: "国际版", anthropic: "https://api.kimi.ai/coding", website: "https://www.kimi.com" },
+        { id: "cn", name: "国内版", anthropic: "https://api.kimi.com/coding", website: "https://www.kimi.com" },
+      ],
+    },
+  ],
+  seen: {
+    legacyrelay: {
+      id: "legacyrelay",
+      anthropic: "https://legacy.example/claude",
+    },
+  },
+}))
 let last, hits = 0, status = 200, slow = false
 const echo = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fetch(req) {
   hits++
@@ -40,6 +65,7 @@ const providers = () => JSON.parse(fs.readFileSync(provPath)).providers
 const prevEnv = {
   UA_SWITCHER_CONFIG: process.env.UA_SWITCHER_CONFIG,
   UA_SWITCHER_PROVIDERS: process.env.UA_SWITCHER_PROVIDERS,
+  UA_SWITCHER_PARTNERS: process.env.UA_SWITCHER_PARTNERS,
   UA_SWITCHER_MAGPIE_DIR: process.env.UA_SWITCHER_MAGPIE_DIR,
 }
 const { default: plugin, _internal } = await import("./index.mjs")
@@ -200,15 +226,65 @@ try {
   fs.writeFileSync(provPath, JSON.stringify({ providers: resetPs }))
   await config({ claudeBilling: true })
 
-  // 4. Orphaned unknown /_ua_claude/<48-hex> surfaces unavailable even when claudeBilling is off
+  // 4. Auto-recovery from providerOrigins, partners.json, and built-in presets + orphaned fallback UI state
   const unknownRoute = `http://127.0.0.1:3426/_ua_claude/${"a".repeat(48)}`
-  const orphanPs = providers()
-  orphanPs.find(p => p.id === "b").anthropic = unknownRoute
-  fs.writeFileSync(provPath, JSON.stringify({ providers: orphanPs }))
+  // 4a. Even if appliedBilling & billingOrigins are lost, providerOrigins heals provider b automatically
+  const savedBeforeOrphan = JSON.parse(fs.readFileSync(cfgPath, "utf8"))
+  savedBeforeOrphan.appliedBilling = {}
+  savedBeforeOrphan.billingOrigins = {}
+  fs.writeFileSync(cfgPath, JSON.stringify(savedBeforeOrphan))
+  const healFromHistoryPs = providers()
+  healFromHistoryPs.find(p => p.id === "b").anthropic = unknownRoute
+  fs.writeFileSync(provPath, JSON.stringify({ providers: healFromHistoryPs }))
   await config({ claudeBilling: false })
+  check("providerOrigins auto-heals stale loopback even when billingOrigins is empty", providers().find(p => p.id === "b").anthropic, original)
+
+  // 4b. Partner preset, built-in preset, ambiguous multi-region preset, and custom sibling-suggestion orphan
+  const recoveryPs = providers().filter(p => !["partner_one", "preset_ds", "kimi_ambig", "orphan_custom"].includes(p.id))
+  recoveryPs.push(
+    { id: "partner_one", preset: "wandapi", anthropic: unknownRoute, baseAPI: "anthropic", proxy: "direct" },
+    { id: "preset_ds", preset: "deepseek", anthropic: unknownRoute, baseAPI: "anthropic", proxy: "direct" },
+    { id: "kimi_ambig", preset: "kimi", anthropic: unknownRoute, baseAPI: "anthropic", proxy: "direct" },
+    {
+      id: "orphan_custom",
+      anthropic: unknownRoute,
+      responses: "https://relay.example.net/v1/responses",
+      baseAPI: "anthropic",
+      proxy: "direct",
+    },
+  )
+  fs.writeFileSync(provPath, JSON.stringify({ providers: recoveryPs }))
+  await config({ claudeBilling: false })
+  const afterRecoveryPs = providers()
+  check("partners.json auto-recovers partner preset endpoint", afterRecoveryPs.find(p => p.id === "partner_one").anthropic, "https://wandapi.example/anthropic")
+  check("builtin preset auto-recovers deepseek endpoint", afterRecoveryPs.find(p => p.id === "preset_ds").anthropic, "https://api.deepseek.com/anthropic")
+
   const orphanState = await state()
-  check("orphaned loopback route surfaces warning when billing off", typeof orphanState.billing?.unavailable?.b, "string")
-  check("orphaned loopback route left intact for user edit", providers().find(p => p.id === "b").anthropic, unknownRoute)
+  check("orphaned unknown loopback route surfaces warning when billing off", typeof orphanState.billing?.unavailable?.orphan_custom, "string")
+  check("orphaned unknown loopback route left intact for user edit", afterRecoveryPs.find(p => p.id === "orphan_custom").anthropic, unknownRoute)
+  check("brokenEndpoints exposes sibling suggestion for custom orphan", orphanState.brokenEndpoints?.orphan_custom?.[0]?.suggestions?.map(s => s.url), ["https://relay.example.net"])
+  check("brokenEndpoints exposes multi-region candidates for kimi", orphanState.brokenEndpoints?.kimi_ambig?.[0]?.suggestions?.map(s => s.url), ["https://api.kimi.ai/coding", "https://api.kimi.com/coding"])
+
+  // 4c. POST /restore-endpoint rejects loopback/invalid URLs and restores valid URLs cleanly
+  const badLoopbackRestore = await fetch(base + "/restore-endpoint", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ providerId: "orphan_custom", field: "anthropic", url: unknownRoute }),
+  })
+  check("POST /restore-endpoint rejects loopback url with 400", badLoopbackRestore.status, 400)
+  const goodRestore = await fetch(base + "/restore-endpoint", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ providerId: "orphan_custom", field: "anthropic", url: "https://relay.example.net" }),
+  })
+  check("POST /restore-endpoint succeeds with 200", goodRestore.status, 200)
+  const goodRestoreBody = await goodRestore.json()
+  check("POST /restore-endpoint clears orphan_custom brokenEndpoints", goodRestoreBody.state?.brokenEndpoints?.orphan_custom, undefined)
+  check("POST /restore-endpoint writes restored url to providers.json", providers().find(p => p.id === "orphan_custom").anthropic, "https://relay.example.net")
+
+  // Restore clean fixture list for stop test
+  const cleanRecoveryPs = providers().filter(p => !["partner_one", "preset_ds", "kimi_ambig", "orphan_custom"].includes(p.id))
+  fs.writeFileSync(provPath, JSON.stringify({ providers: cleanRecoveryPs }))
 
   // 5. stop({ restore: true }) restores providers.json before releasing port and preserves billingOrigins
   const cleanPs = providers()

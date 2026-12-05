@@ -48,6 +48,8 @@ try {
   const changed = await fetch(embedded + "config", { method: "POST", headers: { origin: "null", "content-type": "application/json" }, body: '{"claudeBilling":true,"providerOverrides":{},"excludeProviders":[]}' })
   check("embedded save works", (await changed.json()).ok, true)
   check("embedded save persists canonical config", JSON.parse(fs.readFileSync(cfg)).claudeBilling, true)
+  check("embedded restore-endpoint rejects unknown provider with 404", (await fetch(embedded + "restore-endpoint", { method: "POST", headers: { origin: "null", "content-type": "application/json" }, body: '{"providerId":"missing","field":"anthropic","url":"https://api.anthropic.com"}' })).status, 404)
+  check("ordinary restore-endpoint rejects opaque origin", (await fetch(base + "/restore-endpoint", { method: "POST", headers: { origin: "null", "content-type": "application/json" }, body: '{"providerId":"missing","field":"anthropic","url":"https://api.anthropic.com"}' })).status, 403)
   check("ordinary API still rejects opaque origin", (await fetch(base + "/state", { headers: { origin: "null" } })).status, 403)
   check("capability rejects external origin", (await fetch(embedded + "state", { headers: { origin: "https://example.invalid" } })).status, 403)
   check("invalid capability cannot save", (await fetch(base + "/_ua_ui/" + "0".repeat(48) + "/config", { method: "POST", headers: { origin: "null", "content-type": "application/json" }, body: '{"claudeBilling":false}' })).status, 404)
