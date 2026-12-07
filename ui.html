@@ -709,7 +709,7 @@
             <input type="checkbox" id="sw-billing" class="switch-input">
             <span>Claude billing 兼容（本地转发）</span>
           </label>
-          <label class="switch-label" title="为 Codex 档案的原生 Responses 地址启用本地转发，按请求携带的 API Key 动态派生独立 x-codex-installation-id、session-id/thread-id/x-codex-window-id、每次请求 x-client-request-id 及 client_metadata（需直连代理；关闭可恢复原地址）">
+          <label class="switch-label" title="为 Codex 档案的原生 Responses 地址启用本地转发，按请求携带的 API Key 动态派生独立 x-codex-installation-id、session-id/thread-id/x-codex-window-id、每次请求轮换 x-client-request-id 及 client_metadata，并在中转站因未配置 -max 价格拒绝 reasoning.effort=max（503 codex_model_price_not_configured）或明确拒绝 max 推理档位时自动降级为 xhigh 单次重试（需直连代理；关闭可恢复原地址）">
             <input type="checkbox" id="sw-codex-identity" class="switch-input">
             <span>Codex 多账号身份隔离（本地转发）</span>
           </label>
@@ -717,7 +717,7 @@
       </div>
 
       <p class="section-desc" id="billing-status" style="margin-bottom:8px">Claude billing 兼容默认关闭。开启后跟随档案与排除规则，关闭可恢复原地址。</p>
-      <p class="section-desc" id="codex-status" style="margin-bottom:18px">Codex 多账号身份隔离（本地转发）默认关闭。若在同一供应商内配置了多个账号 Key，开启后可按 Key 彻底隔离设备指纹；关闭恢复原地址。</p>
+      <p class="section-desc" id="codex-status" style="margin-bottom:18px">Codex 多账号身份隔离（本地转发）默认关闭。开启后按 Key 隔离设备指纹、每次请求轮换 x-client-request-id，并在遇到 -max 定价缺失（503）或显式拒绝 max 推理档位时自动降级为 xhigh 重试一次；关闭恢复原地址。</p>
 
       <div id="off-notice" style="display:none;margin-bottom:16px;padding:10px 14px;border-radius:var(--radius-sm);background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.3);color:var(--text);font-size:0.86em;line-height:1.5">
         <strong>ℹ️ 当前已选择「关闭」：</strong>插件已停止改写 User-Agent、请求头与 <code class="mono">metadata.user_id</code>，但请求仍会经过本插件（包含 Anthropic 工具 schema 兼容中间件 <code class="mono">schema.middleware.mjs</code>）。若希望请求完全不经过本插件，请前往 <strong>Magpie 插件管理</strong> 停用本插件（或仅禁用中间件：<code class="mono">magpie plugin options github:x1051445024/magpie-ua-switcher '{"disable":true}'</code>）。
@@ -1098,8 +1098,8 @@
       $("#sw-codex-identity").checked = S.codexIdentity === true;
       const codex = S.codex || { providers: [], unavailable: {} };
       $("#codex-status").textContent = S.codexIdentity
-        ? "Codex 多账号身份隔离已开启 · 生效供应商 " + (codex.providers || []).length + " 个。按请求使用的 API Key 动态派生独立 installation/session 指纹并轮换请求 ID，需直连。无法启用的原因见下表。"
-        : "Codex 多账号身份隔离（本地转发）默认关闭。若在同一供应商内配置了多个账号 Key，开启后可按 Key 彻底隔离设备指纹；关闭恢复原地址。";
+        ? "Codex 多账号身份隔离已开启 · 生效供应商 " + (codex.providers || []).length + " 个。按请求 API Key 隔离 installation/session 指纹、每次请求轮换 x-client-request-id，并在遇到 503 -max 未定价或显式拒绝 max 推理档位时自动降级为 xhigh 重试一次，需直连。无法启用的原因见下表。"
+        : "Codex 多账号身份隔离（本地转发）默认关闭。开启后按 Key 隔离设备指纹、每次请求轮换 x-client-request-id，并在遇到 -max 定价缺失（503）或显式拒绝 max 推理档位时自动降级为 xhigh 重试一次；关闭恢复原地址。";
 
       const verMap = getVersionValues();
 

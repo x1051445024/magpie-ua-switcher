@@ -32,7 +32,7 @@ magpie 有两条上游请求路径，本插件各覆盖一条：
 部分 Codex 中转站（`codex_access_restricted`）会按 `x-codex-installation-id` 及会话/线程 ID 绑定或风控账号；若多个账号共用同一套全局安装 ID 与会话指纹，第二个账号可能被上游拒为 `403 codex_access_restricted`。
 
 - **多供应商方式（默认即生效，无需本地转发）**：从 1.9.7 起，当 `codex` 档案生效时，每个 Responses 线路供应商都会结合本地持久化种子（`sessionIds`）与自身的 `key`（无 `key` 时按 `provider:<id>`）确定性派生独立的一套 `x-codex-installation-id`、`session-id`、`thread-id`、`x-codex-window-id` 及 `extraBody.client_metadata`。新建第二个供应商（或更换供应商 `key`）会自动获得独立 Codex 身份。
-- **单供应商多 Key 池（`codexIdentity: true`）**：如果同一个供应商下配置了多把 Key（Magpie `keys[]` 轮询），静态写入 `providers.json` 的 `headers` / `extraBody` 无法在每次请求时随 Key 变化。此时在网页中开启 **Codex 多账号隔离（本地转发）**（`codexIdentity: true`，默认关闭），并确保该供应商代理为**直连**（网络条件与 `claudeBilling` 一致）。本机转发层（`/_ua_codex/<token>/...`）会读取每次请求的 `Authorization: Bearer` / `x-api-key`，按实际发出的 Key 动态重写独立 `x-codex-installation-id`、`session-id`、`thread-id`、`x-codex-window-id`、每次轮换的 `x-client-request-id`，以及 `/responses` 请求体中插件托管的 `extraBody.client_metadata`（保留外部/手写 `client_metadata`，关闭 `injectMetadata` 时不注入）。
+- **单供应商多 Key 池（`codexIdentity: true`）**：如果同一个供应商下配置了多把 Key（Magpie `keys[]` 轮询），静态写入 `providers.json` 的 `headers` / `extraBody` 无法在每次请求时随 Key 变化。此时在网页中开启 **Codex 多账号身份隔离（本地转发）**（`codexIdentity: true`，默认关闭），并确保该供应商代理为**直连**（网络条件与 `claudeBilling` 一致）。本机转发层（`/_ua_codex/<token>/...`）会读取每次请求的 `Authorization: Bearer` / `x-api-key`，按实际发出的 Key 动态重写独立 `x-codex-installation-id`、`session-id`、`thread-id`、`x-codex-window-id`、每次轮换的 `x-client-request-id`，以及 `/responses` 请求体中插件托管的 `extraBody.client_metadata`（保留外部/手写 `client_metadata`，关闭 `injectMetadata` 时不注入）；自 1.9.10 起，当上游因未配置 `-max` 档位价格返回 `503 codex_model_price_not_configured` 或显式 `400`/`422` 拒绝 `max` 推理强度时，还会自动将 `reasoning.effort` / `reasoning_effort` 从 `"max"` 降级为 `"xhigh"` 并轮换新的 `x-client-request-id` 单次重试（不修改 `model`，正常请求或非匹配错误原样透传）。
 
 1.8.0 之前这个字段来自 **gateway 钩子**（`hooks.mjs`，由 `package.json` 的 `magpie.hooks` 声明），钩子已删除。在小内存机器上装旧版本会撑爆内存：只要声明了这个钩子，magpie 就会把**每一个** agent 请求体——完整历史、系统提示词、工具定义——通过 RPC 复制进 Bun 插件宿主，在宿主里再深拷贝一份，并为防篡改校验重新序列化，哪怕钩子最后对这个请求什么都没改。换到 `extraBody` 后这条路径完全消失。详见 [CHANGELOG](CHANGELOG.md) 1.8.0。
 
@@ -134,7 +134,7 @@ codex/pi 的 UA 系统段按当前机器动态生成（与真实客户端行为�
 - `versions`：手动钉版本，如 `{"codex": "0.170.0"}`，优先级最高。
 - `injectMetadata`：默认 true。为 Claude Code 档案的 Messages provider 写 `metadata.user_id`，以及为 Codex 档案的 Responses provider 写 `client_metadata`（providers.json 的 `extraBody`）；关掉即把插件写过的那份撤掉，不碰其它。
 - `claudeBilling`：默认 false。为支持的原生 Claude Messages 供应商开启最终请求的本机转发；网页显示生效供应商和不支持的网络设置。
-- `codexIdentity`：默认 false。为支持的原生 Codex Responses 供应商开启按 Key 隔离的本机转发（需直连代理），使同供应商多 Key 请求各自拥有独立的 `x-codex-installation-id`、会话/线程/窗口 ID、`x-client-request-id` 与 `client_metadata`。
+- `codexIdentity`：默认 false。为支持的原生 Codex Responses 供应商开启按 Key 隔离的本机转发（需直连代理），使同供应商多 Key 请求各自拥有独立的 `x-codex-installation-id`、会话/线程/窗口 ID、`x-client-request-id` 与 `client_metadata`，并在遇到 `503 codex_model_price_not_configured` 或显式拒绝 `max` 推理档位时自动降级为 `xhigh` 单次重试。
 - `profiles`：自定义档案，合并覆盖同名内置。单形态 `{ "label", "ua", "headers": {"any","anthropic","openai"} }`；双形态 `forms: { anthropic, openai, default }`。
 - `applied` / `appliedHeaders` / `appliedMeta` / `appliedBilling` / `appliedCodex`：插件内部记账，保存 providers.json 的原始/写入请求头、metadata 和转发地址；勿手工编辑，也勿在保留新版供应商配置时回写旧版记账数据。
 - `sessionIds`：内部 Codex（`codex`、`codexInstallation`，同时作为按供应商/Key 派生的本地种子）和 opencode（`opencode`）会话/安装标识，持久化后宿主重载不会重新生成请求头或元数据并触发反复重载。

@@ -6,11 +6,13 @@ import {
   CODEX_PREFIX,
   UUID_V4_RE,
   buildCodexClientMetadata,
+  buildCodexReasoningFallback,
   codexScopeForProvider,
   createCodexTransport,
   deriveCodexIds,
   extractCodexToken,
   extractRequestCredential,
+  isMaxReasoningRefusal,
   isOurCodexClientMetadata,
   validCodexTarget,
 } from "./codex-identity.mjs"
@@ -56,6 +58,7 @@ check("isOurCodexClientMetadata rejects hand-extended keys", isOurCodexClientMet
 let mode = "echo"
 let canceled = false
 let observed
+let requests = []
 const upstream = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -73,10 +76,63 @@ const upstream = Bun.serve({
       bytes,
       json,
     }
+    requests.push(observed)
     if (mode === "gzip") return new Response(gzipSync("compressed codex reply"), { headers: { "content-encoding": "gzip" } })
     if (mode === "failure") return new Response(JSON.stringify({ error: { code: "codex_access_restricted" } }), { status: 403, headers: { "content-type": "application/json", "x-trace": "t1" } })
     if (mode === "ratelimit") return new Response("slow down", { status: 429, headers: { "retry-after": "5" } })
     if (mode === "redirect") return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/steal" } })
+    if (mode === "reject-max-503" && (json?.reasoning?.effort === "max" || json?.reasoning_effort === "max")) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: `${json?.model || "gpt-5.6-sol"}-max: Codex model price is temporarily unavailable.`,
+            code: "codex_model_price_not_configured",
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json", "x-error-probe": "max-503" } },
+      )
+    }
+    if (mode === "reject-max-400" && (json?.reasoning?.effort === "max" || json?.reasoning_effort === "max")) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Unsupported value: 'max' is not supported for reasoning.effort",
+            param: "reasoning.effort",
+            code: "unsupported_value",
+          },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (mode === "always-max-503") {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "gpt-5.6-sol-max: Codex model price is temporarily unavailable.",
+            code: "codex_model_price_not_configured",
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json", "x-retry-cap": "two" } },
+      )
+    }
+    if (mode === "other-503") {
+      return new Response(
+        JSON.stringify({ error: { message: "upstream overloaded", code: "server_overloaded" } }),
+        { status: 503, headers: { "content-type": "application/json", "x-error-probe": "kept-503" } },
+      )
+    }
+    if (mode === "large-max-503") {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "gpt-5.6-sol-max: Codex model price is temporarily unavailable.",
+            code: "codex_model_price_not_configured",
+            pad: "x".repeat(20000),
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json", "x-error-probe": "large-503" } },
+      )
+    }
     if (mode === "stream") {
       return new Response(
         new ReadableStream({
@@ -250,12 +306,132 @@ try {
   )
   check("body exceeding 64 MiB rejected with 413", oversized.status, 413)
 
+  // 4. Reasoning effort "max" -> "xhigh" fallback unit & transport checks
+  const originalNested = { model: "gpt-5.6-sol", reasoning: { effort: "max", summary: "auto" }, input: "hi" }
+  const nestedFallback = buildCodexReasoningFallback(originalNested)
+  check("buildCodexReasoningFallback downgrades nested reasoning.effort to xhigh", JSON.parse(nestedFallback), {
+    model: "gpt-5.6-sol",
+    reasoning: { effort: "xhigh", summary: "auto" },
+    input: "hi",
+  })
+  check("buildCodexReasoningFallback does not mutate original body", originalNested.reasoning.effort, "max")
+  check("buildCodexReasoningFallback downgrades top-level reasoning_effort", JSON.parse(buildCodexReasoningFallback({ model: "gpt-5.1-codex-max", reasoning_effort: " MAX " })), {
+    model: "gpt-5.1-codex-max",
+    reasoning_effort: "xhigh",
+  })
+  check("buildCodexReasoningFallback returns null for non-max effort", buildCodexReasoningFallback({ model: "gpt-5.6-sol", reasoning: { effort: "xhigh" } }), null)
+  check("buildCodexReasoningFallback returns null when reasoning missing", buildCodexReasoningFallback({ model: "gpt-5.6-sol", input: "hi" }), null)
+
+  check("isMaxReasoningRefusal matches 503 codex_model_price_not_configured", isMaxReasoningRefusal(503, { error: { code: "codex_model_price_not_configured", message: "bad" } }), true)
+  check("isMaxReasoningRefusal matches 503 -max price message", isMaxReasoningRefusal(503, { error: { message: "gpt-5.6-sol-max: Codex model price is temporarily unavailable." } }), true)
+  check("isMaxReasoningRefusal matches 400/422 explicit max effort refusal", isMaxReasoningRefusal(400, { error: { param: "reasoning.effort", message: "Unsupported value: 'max'" } }), true)
+  check("isMaxReasoningRefusal matches 422 explicit max effort refusal", isMaxReasoningRefusal(422, { error: { message: "reasoning_effort 'max' is not supported" } }), true)
+  check("isMaxReasoningRefusal rejects generic 503", isMaxReasoningRefusal(503, { error: { code: "server_overloaded", message: "overloaded" } }), false)
+  check("isMaxReasoningRefusal rejects generic 400", isMaxReasoningRefusal(400, { error: { message: "invalid json" } }), false)
+  check("isMaxReasoningRefusal rejects 403 codex_access_restricted", isMaxReasoningRefusal(403, { error: { code: "codex_access_restricted", message: "gpt-5.6-sol-max: Codex model price is temporarily unavailable." } }), false)
+  check("isMaxReasoningRefusal rejects 429", isMaxReasoningRefusal(429, { error: { code: "codex_model_price_not_configured" } }), false)
+
+  // Transport: 503 codex_model_price_not_configured retries once with xhigh and fresh x-client-request-id
+  mode = "reject-max-503"
+  requests = []
+  const max503 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max", summary: "auto" }, input: "hello" }),
+  })
+  check("503 max pricing refusal succeeds after retry", max503.status, 200)
+  check("503 max pricing refusal retries exactly once", requests.length, 2)
+  check("attempt 1 sent reasoning.effort=max", requests[0].json.reasoning, { effort: "max", summary: "auto" })
+  check("attempt 2 downgraded reasoning.effort=xhigh and kept summary", requests[1].json.reasoning, { effort: "xhigh", summary: "auto" })
+  check("attempt 2 preserved model and client_metadata", [requests[1].json.model, requests[1].json.client_metadata], ["gpt-5.6-sol", buildCodexClientMetadata(a1.sessionId, a1.installationId)])
+  check("attempt 2 rotated x-client-request-id", requests[1].headers.get("x-client-request-id") !== requests[0].headers.get("x-client-request-id"), true)
+  check("attempt 2 kept valid UUIDv4 x-client-request-id", UUID_V4_RE.test(requests[1].headers.get("x-client-request-id")), true)
+
+  // Transport: 400 explicit reasoning.effort max refusal retries once
+  mode = "reject-max-400"
+  requests = []
+  const max400 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning_effort: "max", input: "hello" }),
+  })
+  check("400 max refusal succeeds after retry", max400.status, 200)
+  check("400 max refusal retries once with reasoning_effort=xhigh", [requests.length, requests[1].json.reasoning_effort], [2, "xhigh"])
+
+  // Transport: works when injectMetadata is false without injecting client_metadata
+  mode = "reject-max-503"
+  requests = []
+  const noMetaMax = await fetch(`http://127.0.0.1:${server.port}${CODEX_PREFIX}${noMetaTok}/responses`, {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" }, input: "hi" }),
+  })
+  check("injectMetadata=false still performs 503 max fallback", [noMetaMax.status, requests.length, "client_metadata" in requests[1].json], [200, 2, false])
+
+  // Transport: healthy 200 never rewrites max
+  mode = "echo"
+  requests = []
+  const okMax = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" }, input: "hi" }),
+  })
+  check("healthy 200 preserves reasoning.effort=max in 1 request", [okMax.status, requests.length, (await okMax.json()).reasoning.effort], [200, 1, "max"])
+
+  // Transport: unrelated 503, oversized >16KiB 503, 403, double-503 cap, non-Codex UA
+  mode = "other-503"
+  requests = []
+  const other503 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" } }),
+  })
+  check("unrelated 503 does not retry and preserves status/header/body", [other503.status, requests.length, other503.headers.get("x-error-probe"), await other503.json()], [503, 1, "kept-503", { error: { message: "upstream overloaded", code: "server_overloaded" } }])
+
+  mode = "large-max-503"
+  requests = []
+  const large503 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" } }),
+  })
+  check("oversized >16KiB 503 does not retry and replays every byte", [large503.status, requests.length, large503.headers.get("x-error-probe"), (await large503.json()).error.pad.length], [503, 1, "large-503", 20000])
+
+  mode = "failure"
+  requests = []
+  const max403 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" } }),
+  })
+  check("403 codex_access_restricted with max does not retry", [max403.status, requests.length], [403, 1])
+
+  mode = "always-max-503"
+  requests = []
+  const double503 = await fetch(base + "/responses", {
+    method: "POST",
+    headers: codexHeaders({ authorization: "Bearer sk-acc-1" }),
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" } }),
+  })
+  check("double-503 retries at most once", [double503.status, requests.length, double503.headers.get("x-retry-cap")], [503, 2, "two"])
+
+  mode = "reject-max-503"
+  requests = []
+  const nonCodexMax = await fetch(base + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json", "user-agent": "synthetic-caller", authorization: "Bearer sk-acc-1" },
+    body: JSON.stringify({ model: "gpt-5.6-sol", reasoning: { effort: "max" } }),
+  })
+  check("non-Codex UA does not retry on 503", [nonCodexMax.status, requests.length], [503, 1])
+
   // Retired route passes through unmodified during grace window
+  mode = "reject-max-503"
+  requests = []
   manager.retireExcept(new Set())
-  const passthruBody = JSON.stringify({ model: "gpt-5.6-codex" })
-  await fetch(base + "/responses", { method: "POST", headers: codexHeaders({ authorization: "Bearer sk-acc-1" }), body: passthruBody })
+  const passthruBody = JSON.stringify({ model: "gpt-5.6-codex", reasoning: { effort: "max" } })
+  const retiredResp = await fetch(base + "/responses", { method: "POST", headers: codexHeaders({ authorization: "Bearer sk-acc-1" }), body: passthruBody })
   check("retired route preserves caller installation header", observed.headers.get("x-codex-installation-id"), seed)
-  check("retired route passes body unmodified", new TextDecoder().decode(observed.bytes), passthruBody)
+  check("retired route passes body unmodified and never retries", [retiredResp.status, requests.length, new TextDecoder().decode(observed.bytes)], [503, 1, passthruBody])
 
   // Dead upstream returns generic 502 without leaking upstream port
   manager.register(`http://127.0.0.1:${upstream.port}/codex`, token, { providerId: "sharedchat", seed })

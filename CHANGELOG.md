@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.9.10 - 2026-12-07
+
+**为 Codex 本地转发新增 `reasoning.effort: "max" -> "xhigh"` 单次自动降级重试（Issue #7 后续排查） / Bounded single-retry `reasoning.effort: "max" -> "xhigh"` fallback on Codex loopback transport (Issue #7 follow-up)**
+
+### 中文
+
+- 排查 [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7) 反馈的 ZCode 调用 `new.sharedchat.cc` 时先报 `503 codex_model_price_not_configured`（`gpt-5.6-sol-max: Codex model price is temporarily unavailable.`）、1 秒后重试报 `403 codex_access_restricted` 问题：
+  - 确认上游 HTTP 请求头已由 Magpie 剥离 `X-Zcode-*` 并与 Cherry Studio 一致；触发 503 的直接原因是 ZCode 请求体携带 `reasoning.effort: "max"`，中转站按模型名拼接 `-max` 查价时未配置对应价格表；同时由于未开启 `codexIdentity` 本地转发，重试请求复用了相同的静态 `x-client-request-id`。
+  - 在 `codex-identity.mjs` 新增 `buildCodexReasoningFallback`、`isMaxReasoningRefusal` 与有界响应体检查 `inspectCodexReasoningRefusal`（上限 16 KiB，非匹配响应零损流式回放）：当开启「Codex 多账号身份隔离（本地转发）」且请求携带 `reasoning.effort: "max"`（或顶层 `reasoning_effort: "max"`）遇到 `503 codex_model_price_not_configured` 或显式 `400`/`422` 拒绝 `max` 推理档位时，自动将推理强度降级为 `"xhigh"` 并轮换新的 `x-client-request-id` 单次重试（不修改 `model`，正常响应与其它错误均原样透传）。
+  - 更新 `ui.html`、`README.md` 与 `README.zh-CN.md` 中关于 `codexIdentity` 本地转发的说明。
+- 验证：在 `selftest-codex-identity.mjs` 中新增 `buildCodexReasoningFallback`、`isMaxReasoningRefusal` 及 503/400 重试、非匹配 503/403/超限流回放、关闭 `injectMetadata`、非 Codex UA 与停用路由不重试等回归用例，全部 6 组隔离自检及前端脚本语法检查均通过。
+
+### English
+
+- Investigated the ZCode failure follow-up in [issue #7](https://github.com/x1051445024/magpie-ua-switcher/issues/7) (`503 codex_model_price_not_configured` on `gpt-5.6-sol-max`, followed 1s later by `403 codex_access_restricted`):
+  - Verified that outgoing HTTP headers were already clean (identical to Cherry Studio, with `X-Zcode-*` stripped by Magpie). The `503` occurred because ZCode sent `reasoning.effort: "max"`, causing the relay's price lookup to synthesize `gpt-5.6-sol-max`, while `codexIdentity` loopback forwarding was off so retries reused the same static `x-client-request-id`.
+  - Added `buildCodexReasoningFallback`, `isMaxReasoningRefusal`, and bounded 16 KiB `inspectCodexReasoningRefusal` (with lossless `ReadableStream` replay for non-matching errors) to `codex-identity.mjs`: when `codexIdentity` loopback forwarding is enabled and a `Codex` `/responses` request with `reasoning.effort: "max"` (or top-level `reasoning_effort: "max"`) hits `503 codex_model_price_not_configured` or an explicit `400`/`422` `max` reasoning refusal, the transport retries once with `"xhigh"` and a fresh `x-client-request-id` without modifying `model` or touching healthy/non-matching responses.
+  - Updated `ui.html`, `README.md`, and `README.zh-CN.md` to document the automatic `"max" -> "xhigh"` fallback on `codexIdentity` loopback forwarding.
+- Validation: added unit and loopback transport regression tests in `selftest-codex-identity.mjs`; all 6 isolated selftest suites and the `ui.html` script syntax check passed.
+
 ## 1.9.9 - 2026-12-05
 
 **自动与一键恢复 Magpie 供应商默认端点（Issue #8 后续优化） / Automatic and one-click provider default endpoint recovery (Issue #8 follow-up)**

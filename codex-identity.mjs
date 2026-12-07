@@ -9,6 +9,7 @@ export const CODEX_CLIENT_METADATA_KEYS = ["x-codex-installation-id", "session_i
 
 const TOKEN_RE = /^[0-9a-f]{48}$/
 const CODEX_UA_RE = /^codex_cli_rs\//i
+const REASONING_INSPECT_LIMIT = 16384
 const HOP_HEADERS = ["host", "connection", "content-length", "transfer-encoding", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade"]
 
 export function newCodexSessionId() {
@@ -126,6 +127,104 @@ function isPlainObject(v) {
   return proto === Object.prototype || proto === null
 }
 
+export function buildCodexReasoningFallback(body) {
+  if (!isPlainObject(body)) return null
+  const hasNestedMax =
+    isPlainObject(body.reasoning) &&
+    typeof body.reasoning.effort === "string" &&
+    body.reasoning.effort.trim().toLowerCase() === "max"
+  const hasTopMax =
+    typeof body.reasoning_effort === "string" &&
+    body.reasoning_effort.trim().toLowerCase() === "max"
+  if (!hasNestedMax && !hasTopMax) return null
+  const next = { ...body }
+  if (hasNestedMax) next.reasoning = { ...body.reasoning, effort: "xhigh" }
+  if (hasTopMax) next.reasoning_effort = "xhigh"
+  return JSON.stringify(next)
+}
+
+export function isMaxReasoningRefusal(status, parsedError) {
+  if (status !== 503 && status !== 400 && status !== 422) return false
+  if (!parsedError || typeof parsedError !== "object") return false
+  const code = String(parsedError?.error?.code ?? parsedError?.code ?? "").trim().toLowerCase()
+  const message = String(parsedError?.error?.message ?? parsedError?.message ?? "")
+  const param = String(parsedError?.error?.param ?? parsedError?.param ?? "").trim().toLowerCase()
+  if (code === "codex_model_price_not_configured") return true
+  if (/codex\s+model\s+price\s+is\s+temporarily\s+unavailable/i.test(message)) return true
+  if (status === 503 && /-max\b/i.test(message) && /price|unavailable|not[_\s-]?configured/i.test(message)) return true
+  if (
+    (status === 400 || status === 422) &&
+    (param === "reasoning.effort" || param === "reasoning_effort" || /reasoning[._\s]?effort/i.test(message)) &&
+    /\bmax\b/i.test(message) &&
+    /unsupported|not\s+supported|invalid|unavailable|allowed|must\s+be|does\s+not\s+support/i.test(message)
+  ) {
+    return true
+  }
+  return false
+}
+
+async function inspectCodexReasoningRefusal(response) {
+  if (!response.body) return { response, refused: false }
+  const reader = response.body.getReader()
+  const chunks = []
+  let size = 0
+  let ended = false
+  while (size <= REASONING_INSPECT_LIMIT) {
+    const part = await reader.read()
+    if (part.done) {
+      ended = true
+      break
+    }
+    chunks.push(part.value)
+    size += part.value.length
+  }
+  let refused = false
+  if (ended && size <= REASONING_INSPECT_LIMIT) {
+    try {
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset)
+        offset += chunk.length
+      }
+      const parsed = JSON.parse(new TextDecoder().decode(bytes))
+      refused = isMaxReasoningRefusal(response.status, parsed)
+    } catch {}
+  }
+  if (refused) {
+    await reader.cancel()
+    return { response, refused: true }
+  }
+  const replay = new ReadableStream({
+    async pull(controller) {
+      if (chunks.length) {
+        controller.enqueue(chunks.shift())
+        return
+      }
+      if (ended) {
+        controller.close()
+        return
+      }
+      try {
+        const part = await reader.read()
+        if (part.done) controller.close()
+        else controller.enqueue(part.value)
+      } catch (e) {
+        controller.error(e)
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
+  return {
+    response: new Response(replay, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+    refused: false,
+  }
+}
+
 export function createCodexTransport() {
   const routes = new Map()
   return {
@@ -205,6 +304,7 @@ export function createCodexTransport() {
       }
 
       let body
+      let fallbackBody = null
       try {
         if (request.method === "POST") {
           const bytes = new Uint8Array(await request.arrayBuffer())
@@ -212,7 +312,6 @@ export function createCodexTransport() {
           body = bytes
           if (
             isCodexUa &&
-            r.injectMetadata &&
             (rawSuffix === "/responses" || rawSuffix === "/v1/responses") &&
             /application\/json/i.test(headers.get("content-type") ?? "") &&
             !headers.has("content-encoding")
@@ -220,23 +319,37 @@ export function createCodexTransport() {
             try {
               const parsed = JSON.parse(new TextDecoder().decode(bytes))
               if (isPlainObject(parsed)) {
-                const knownInstallIds = [...r.knownInstallIds, derived.installationId]
-                if (!("client_metadata" in parsed) || isOurCodexClientMetadata(parsed.client_metadata, { knownInstallIds })) {
-                  parsed.client_metadata = buildCodexClientMetadata(derived.sessionId, derived.installationId)
-                  body = JSON.stringify(parsed)
+                if (r.injectMetadata) {
+                  const knownInstallIds = [...r.knownInstallIds, derived.installationId]
+                  if (!("client_metadata" in parsed) || isOurCodexClientMetadata(parsed.client_metadata, { knownInstallIds })) {
+                    parsed.client_metadata = buildCodexClientMetadata(derived.sessionId, derived.installationId)
+                    body = JSON.stringify(parsed)
+                  }
                 }
+                fallbackBody = buildCodexReasoningFallback(parsed)
               }
             } catch {}
           }
         }
-        const response = await fetch(destination, {
-          method: request.method,
-          headers,
-          body,
-          proxy: "",
-          redirect: "manual",
-          signal: request.signal,
-        })
+        const send = (outgoing, attemptHeaders = headers) =>
+          fetch(destination, {
+            method: request.method,
+            headers: attemptHeaders,
+            body: outgoing,
+            proxy: "",
+            redirect: "manual",
+            signal: request.signal,
+          })
+        let response = await send(body)
+        if (fallbackBody && (response.status === 503 || response.status === 400 || response.status === 422)) {
+          const inspected = await inspectCodexReasoningRefusal(response)
+          response = inspected.response
+          if (inspected.refused) {
+            const retryHeaders = new Headers(headers)
+            retryHeaders.set("x-client-request-id", newCodexSessionId())
+            response = await send(fallbackBody, retryHeaders)
+          }
+        }
         if (response.status >= 300 && response.status < 400) {
           await response.body?.cancel()
           return fail(502, "Codex transport does not follow upstream redirects.")
